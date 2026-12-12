@@ -1,0 +1,341 @@
+"""Downloads songs: two at a time, each on its own thread.
+
+A song is fetched and made into an MP3 by yt-dlp and ffmpeg in a temporary folder,
+gets its details and cover, and only then moves to its place in the download
+folder (see layout.py). So there's never half a song in the library.
+"""
+
+import io
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+from . import layout, lookup
+from .owned import video_of
+from .titles import key, song_key
+
+AT_ONCE = 2
+TRIES = 4               # YouTube sometimes refuses a download; asking again mostly helps
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Refused(Exception):
+    """YouTube said no this time."""
+
+
+class Problem(Exception):
+    """Something went wrong; the text is for the user."""
+
+
+class Job(threading.Thread):
+    """One song. Puts in `results`:
+        ("status", song id, text)          while it's busy
+        ("done", song id, path)            the finished file
+        ("failed", song id, text)          or why not (None: it was cancelled)"""
+
+    _moving = threading.Lock()
+
+    def __init__(self, song, folder, temp, results, log, fix_artist):
+        super().__init__(daemon=True, name="youtube-download")
+        self.song = dict(song)      # a copy: what it was when the download started
+        self.folder, self.results, self.log = folder, results, log
+        self.fix_artist = fix_artist            # spells an artist like the library does
+        self.temp = os.path.join(temp, self.song["id"])
+        self.cancelled = False
+        self._process = None
+        self._lock = threading.Lock()
+        self.start()
+
+    def cancel(self):
+        with self._lock:
+            self.cancelled = True
+            if self._process is not None and self._process.poll() is None:
+                # yt-dlp and the ffmpeg it may have started
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(self._process.pid)],
+                               capture_output=True, creationflags=NO_WINDOW)
+
+    def _tell(self, what, value):
+        self.results.put((what, self.song["id"], value))
+
+    def run(self):
+        try:
+            shutil.rmtree(self.temp, ignore_errors=True)
+            os.makedirs(self.temp)
+            self._tell("status", "Starting…")
+            for attempt in range(1, TRIES + 1):
+                try:
+                    path, info = self._fetch()
+                    break
+                except Refused:
+                    if attempt == TRIES:
+                        raise Problem("YouTube refused the download. Updating yt-dlp may help.") from None
+                    self._tell("status", "Trying again…")
+                    for _ in range(attempt * 10):
+                        self._check()
+                        time.sleep(.1)
+            self._tell("status", "Saving…")
+            self._complete(info)
+            self._check()
+            self._write_tags(path)
+            self._check()
+            with Job._moving:           # two songs may want the same name
+                target = self._move(path)
+            self._tell("done", target)
+        except Cancelled:
+            self._tell("failed", None)
+        except Problem as exc:
+            self._tell("failed", str(exc))
+        except OSError as exc:
+            self.log(f"{self.song['id']}: {exc!r}")
+            self._tell("failed", "The disk is full." if exc.errno == 28 else
+                       f"Can't save it: {exc.strerror or exc}")
+        except Exception as exc:
+            self.log(f"{self.song['id']}: {exc!r}")
+            self._tell("failed", f"Something went wrong: {exc}")
+        finally:
+            shutil.rmtree(self.temp, ignore_errors=True)
+
+    def _check(self):
+        if self.cancelled:
+            raise Cancelled
+
+    # ------------------------------------------------------------ the audio
+    def _fetch(self):
+        if shutil.which("ffmpeg") is None:
+            raise Problem("ffmpeg isn't installed (needed to make MP3s).")
+        command = [
+            sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--no-warnings",
+            "--socket-timeout", "20", "--js-runtimes", "node", "--js-runtimes", "deno",
+            "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "320K",
+            "--no-simulate", "--progress", "--newline",
+            "--print", "before_dl:INFO %(.{track,artists,album,release_year,upload_date,live_status})j",
+            "--progress-template", "download:PART %(progress.downloaded_bytes)s "
+                                   "%(progress.total_bytes,progress.total_bytes_estimate)s",
+            "-P", self.temp, "-o", "song.%(ext)s", "--",
+            f"https://www.youtube.com/watch?v={self.song['id']}"]
+        with self._lock:
+            self._check()
+            process = self._process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                encoding="utf-8", errors="replace", env=dict(os.environ, PYTHONUTF8="1"),
+                creationflags=NO_WINDOW)
+        errors = []
+        reader = threading.Thread(target=lambda: errors.extend(process.stderr), daemon=True)
+        reader.start()
+        info, shown = {}, None
+        for line in process.stdout:
+            word, _, rest = line.strip().partition(" ")
+            text = None
+            if word == "INFO":
+                info = json.loads(rest)
+            elif word == "PART":
+                numbers = re.findall(r"[\d.]+", rest)
+                if len(numbers) == 2 and float(numbers[1]):
+                    percent = int(100 * float(numbers[0]) / float(numbers[1]))
+                    text = f"Downloading {percent}%" if percent < 100 else "Making an MP3…"
+            if text and text != shown:
+                shown = text
+                self._tell("status", text)
+        process.wait()
+        reader.join(2)
+        self._check()
+        path = os.path.join(self.temp, "song.mp3")
+        if process.returncode or not os.path.isfile(path):
+            self.log(f"{self.song['id']}: yt-dlp: " + "".join(errors)[-1500:])
+            if "HTTP Error 403" in "".join(errors):
+                raise Refused
+            raise Problem(lookup.explain("".join(errors)))
+        return path, info
+
+    # ------------------------------------------------------------ details
+    def _complete(self, info):
+        """What's still missing: the album's details, the year and the cover."""
+        song = self.song
+        # Playlists only tell the video's title. Now the real names are known, if the record
+        # company put it online; they're better, unless the user changed them.
+        if song.get("list") and info.get("track") and info.get("artists") and not song.get("edited"):
+            song["title"] = info["track"]
+            song["artist"] = self.fix_artist(", ".join(dict.fromkeys(info["artists"])))
+            if info.get("album") and not song["album"]:
+                song["album"] = song["found_album"] = info["album"]
+        match = None
+        if not song["cover_checked"] or (song["album"] and not song.get("album_id") and not song.get("track")):
+            try:
+                found = lookup.search_music(f"{song['artist']} {song['title']}")
+                match = lookup.best_match(song, found)
+            except Exception as exc:        # no reason to lose the song
+                self.log(f"{song['id']}: YouTube Music: {exc!r}")
+        if match is not None:
+            if not song["cover_checked"]:
+                song["cover"], song["cover_from"] = match["cover"], "music"
+            if song["album"] and key(match["album"]) == key(song["album"]):
+                song["album_id"] = match["album_id"]
+        # Not if the album was changed by hand: then it isn't this one.
+        if song.get("album_id") and key(song["album"]) == key(song.get("found_album", song["album"])):
+            try:
+                album = lookup.album_details(song["album_id"])
+                song["year"] = album["year"]
+                song["album_artist"] = album["artist"] or song.get("album_artist")
+                song["single"] = album["kind"] == "Single"
+                song["track"] = song.get("track") or album["tracks"].get(song_key(song["title"]))
+            except Exception as exc:
+                self.log(f"{song['id']}: album: {exc!r}")
+        song["year"] = song.get("year") or str(info.get("release_year") or (info.get("upload_date") or "")[:4])
+
+    def _main_artist(self):
+        """Whose folder it goes in: the album's artist, or the first one named."""
+        album_artist = self.song.get("album_artist")
+        return (self.fix_artist(album_artist) if album_artist else
+                self.song["artist"].split(",")[0].strip() or self.song["artist"])
+
+    def _cover(self):
+        if not self.song["cover"]:
+            return None
+        try:
+            image = lookup.load_cover(self.song["cover"], lookup.COVER_SIZE)
+        except Exception as exc:
+            self.log(f"{self.song['id']}: cover: {exc!r}")
+            return None
+        data = io.BytesIO()
+        image.save(data, "JPEG", quality=90)
+        return data.getvalue()
+
+    def _write_tags(self, path):
+        from mutagen.id3 import APIC, ID3, TALB, TDRC, TIT2, TPE1, TPE2, TRCK, TXXX
+        song, link = self.song, f"https://www.youtube.com/watch?v={self.song['id']}"
+        tags = ID3()
+        tags.add(TIT2(encoding=3, text=song["title"]))
+        tags.add(TPE1(encoding=3, text=song["artist"]))
+        tags.add(TPE2(encoding=3, text=self._main_artist()))
+        if song["album"]:
+            tags.add(TALB(encoding=3, text=song["album"]))
+        track = song.get("number") if song.get("playlist") else song.get("track")
+        if track:
+            tags.add(TRCK(encoding=3, text=str(track)))
+        if song["year"]:
+            tags.add(TDRC(encoding=3, text=song["year"]))
+        for name in ("purl", "comment"):        # as in the earlier downloads
+            tags.add(TXXX(encoding=3, desc=name, text=link))
+        cover = self._cover()
+        if cover:
+            tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Album cover", data=cover))
+        tags.save(path, v2_version=4)
+
+    # ------------------------------------------------------------ its place
+    def _move(self, path):
+        song = self.song
+        album = "" if song.get("single") else song["album"]
+        target = layout.song_path(
+            self.folder, song["title"], song["artist"] if song.get("playlist") else self._main_artist(),
+            album, song.get("track"), song.get("playlist", ""), song.get("number"), song.get("count", 0))
+        if os.path.exists(target):
+            if video_of(target) == song["id"]:
+                return target                   # this very song is there already
+            stem, number = target[:-4], 2
+            while os.path.exists(target):
+                target = f"{stem} ({number}).mp3"
+                number += 1
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        part = target + ".part"                 # it may be another drive: copying takes a moment
+        try:
+            shutil.copyfile(path, part)
+            self._check()
+            os.replace(part, target)
+        except BaseException:
+            if os.path.exists(part):
+                os.remove(part)
+            raise
+        return target
+
+
+class Downloader:
+    """Keeps AT_ONCE songs of the list going. Everything here runs on the app's thread."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.temp = os.path.join(plugin.api.data_dir, "temp")
+        shutil.rmtree(self.temp, ignore_errors=True)        # left from last time
+        self.results = queue.Queue()
+        self.jobs = {}          # song id -> Job
+        self._polling = False
+        self.paused = ""        # why it doesn't go on with the next song (text), or ""
+        self._counts = {"done": 0, "failed": 0}     # since the last time everything was ready
+
+    def start(self):
+        """Begin with songs that are waiting, if there's room."""
+        if self.paused or self.plugin.updating:
+            return
+        for song in self.plugin.downloads:
+            if len(self.jobs) >= AT_ONCE or not self.plugin.folder:
+                break
+            if song["status"] == "waiting" and song["id"] not in self.jobs:
+                path = self.plugin.owned.video(song["id"])
+                if path:                # this very video is there: never download it twice
+                    song["status"], song["detail"] = "done", "Already downloaded"
+                    self.plugin.downloaded(song, path)
+                    self.plugin.status_changed(song)
+                    continue
+                song["status"], song["detail"] = "busy", "Starting…"
+                self.jobs[song["id"]] = Job(song, self.plugin.folder, self.temp, self.results,
+                                            self.plugin.api.log, self.plugin.fix_artist)
+                self.plugin.status_changed(song)
+        if self.jobs and not self._polling:
+            self._polling = True
+            self.plugin.api.after(150, self._poll)
+
+    def cancel(self, video):
+        if video in self.jobs:
+            self.jobs[video].cancel()
+
+    def cancel_all(self):
+        for job in self.jobs.values():
+            job.cancel()
+        for job in self.jobs.values():
+            job.join(3)         # it cleans up after itself
+
+    def _poll(self):
+        self._polling = False
+        while True:
+            try:
+                what, video, value = self.results.get_nowait()
+            except queue.Empty:
+                break
+            song = next((s for s in self.plugin.downloads if s["id"] == video), None)
+            if what == "status":
+                if song is not None:
+                    song["detail"] = value
+                    self.plugin.status_changed(song)
+                continue
+            job = self.jobs.pop(video)
+            if song is not None and song["status"] != "busy":
+                song = None                 # removed, and added again in the meantime
+            if what == "done":
+                self.plugin.downloaded(job.song, value)
+                if song is not None:        # with the names it was saved under
+                    song.update({k: job.song[k] for k in ("title", "artist", "album")})
+            if song is not None:            # still on the list
+                song["status"], song["detail"] = what, value if what == "failed" else ""
+                self._counts[what] += 1
+                if value in lookup.FOR_ALL:
+                    self.paused = value
+                self.plugin.status_changed(song)
+                self.plugin.queue_changed()
+        self.start()
+        if self.jobs and not self._polling:         # paused, but others are still busy
+            self._polling = True
+            self.plugin.api.after(150, self._poll)
+        elif not self.jobs and any(self._counts.values()):
+            done, failed = self._counts["done"], self._counts["failed"]
+            self._counts = {"done": 0, "failed": 0}
+            self.plugin.api.flash(f"YouTube: {done} song{'' if done == 1 else 's'} downloaded"
+                                  + (f", {failed} failed" if failed else ""))
