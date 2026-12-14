@@ -23,6 +23,7 @@ SPOTIFY_TRACK = re.compile(r"(?:^|/)track[/:]([A-Za-z0-9]{22})\b")
 NEAR = 30               # seconds: more difference in length, and it's another version
 WAIT = 60               # seconds for the player to read a new song
 ONE_SONG = "That isn't a link to one song."
+WHOLE = "That's a whole album or playlist. Send a link to one song."
 
 
 class Problem(Exception):
@@ -154,6 +155,12 @@ class Asked:
             if spotify:
                 return spotify_song(link)
             kind, value, _playlist = lookup.parse(link)
+            if kind == "playlist" and "list=OLAK5uy" in value:      # an album: a single is one too
+                songs = _look(kind, value)
+                if len(songs) == 1:
+                    return songs[0]
+            if kind == "playlist":
+                raise Problem(WHOLE)
             if kind != "video":
                 raise Problem(ONE_SONG)
             return _look("video", value)[0]
@@ -170,7 +177,10 @@ class Asked:
             elif song is None and only_music:
                 request.tell("failed", "That isn't a song on YouTube Music.")
             else:
-                song = self.plugin.tidy(song) if song is not None else wanted
+                if song is None or song is wanted:
+                    song = wanted
+                else:
+                    song = self.plugin.tidy(song)
                 self._when_known(lambda: request.open and self._get(request, song, longest))
         self._later(request, details, on_music)
 
@@ -179,11 +189,25 @@ class Asked:
         def near(songs, seconds):
             return [s for s in songs if not wanted["length"] or not s["length"]
                     or abs(s["length"] - wanted["length"]) <= seconds]
+        kind = ""
+        if not spotify:             # (the search doesn't always have the song from the link, so that isn't enough)
+            try:
+                kind = lookup.music_kind(wanted["id"])
+            except (OSError, ValueError) as exc:
+                self.api.log(f"{wanted['id']}: YouTube Music: {exc!r}")
         names = f"{wanted['artist']} {wanted['title']}"
-        songs = lookup.search_music(names)
-        this = next((s for s in songs if s["id"] == wanted.get("id")), None)
-        # (a music video can have a long beginning or end)
-        song = this or lookup.best_match({"album": "", **wanted}, near(songs, NEAR if spotify else 4 * NEAR))
+        song = None
+        for text in (names, f"{wanted['title']} {wanted['artist'].split(',')[0]}"):     # (the answer isn't always as good)
+            songs = lookup.search_music(text)
+            song = next((s for s in songs if s["id"] == wanted.get("id")), None)
+            if song is None and kind == "song":
+                song = wanted
+            if song is None:        # (a music video can have a long beginning or end)
+                song = lookup.best_match({"album": "", **wanted}, near(songs, NEAR if spotify else 4 * NEAR))
+            if song is not None:
+                break
+        if song is None and kind == "video":
+            song = wanted
         if song is None and spotify and not only_music:
             videos = near(_look("search", names), NEAR)
             for video in videos:

@@ -193,6 +193,18 @@ def search_music(text):
     return [song for song in songs if song is not None]
 
 
+def music_kind(video):
+    """What YouTube Music says a video is: "song" (from the record company), "video" (an official music video),
+    or "" (something that someone put online)."""
+    data = _ask_music("next", videoId=video)
+    for row in _find(data, "playlistPanelVideoRenderer"):
+        if row.get("videoId") == video:
+            kind = next(_find(row.get("navigationEndpoint"), "musicVideoType"), "")
+            return {"MUSIC_VIDEO_TYPE_ATV": "song", "MUSIC_VIDEO_TYPE_OMV": "video",
+                    "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC": "video"}.get(kind, "")
+    return ""
+
+
 def best_match(song, found):
     """The same song among `found`: from the same album if possible, and the closest in
     length; or None."""
