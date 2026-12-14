@@ -16,6 +16,8 @@ class DownloadsBlock:
         self.rows = []           # the parts of each place for a song: see _make_row()
         self._shown = None       # what's drawn now
         frame, fonts = block.frame, self.api.fonts()
+        self.view = tk.Frame(frame)      # with the rows
+        self.scroll = block.scroll(self.draw)
         self.message = tk.Label(frame, font=fonts["normal"], justify="left", anchor="nw", bd=0, padx=0, pady=0)
         self.problem = tk.Label(frame, font=fonts["small"], anchor="w", bd=0, padx=0, pady=0)
         self.again = tk.Button(frame, font=fonts["small"], relief="flat", bd=0, highlightthickness=0, takefocus=0,
@@ -58,23 +60,28 @@ class DownloadsBlock:
         strip = lines[1] + 14 if (paused or count["failed"]) else 0
         if strip and height < strip + row:
             strip = 0
-        fit = max(1, (height - strip) // row)
-        shown = sorted(songs, key=lambda s: ORDER.index(s["status"]))[:fit]
+        room = height - strip
+        left = self.scroll.fit(0, 0, width, room, len(songs) * row, row)
+        offset = self.scroll.offset
+        first = offset // row
+        shown = sorted(songs, key=lambda s: ORDER.index(s["status"]))[first:-(-(offset + room) // row)]
         rows = [(s["title"], s["artist"], s["status"], *self._progress(s)) for s in shown]
-        state = (width, height, lines, fonts["normal"].actual("family"), rows, count, paused, failed, self.block.bg, colors)
+        state = (width, height, lines, fonts["normal"].actual("family"), rows, left, offset, count, paused, failed, self.block.bg, colors)
         if state == self._shown:
             return
         self._shown = state
         self.block.info(f"{count['done']} of {len(songs)} song{'' if len(songs) == 1 else 's'}" if songs else "")
 
+        self.view.configure(bg=self.block.bg)
+        self.view.place(x=0, y=0, width=left, height=room)
         while len(self.rows) < len(rows):
             self.rows.append(self._make_row())
         for i, parts in enumerate(self.rows):
             if i >= len(rows):
                 parts["row"].place_forget()
                 continue
-            parts["row"].place(x=0, y=i * row, width=width, height=row)
-            self._fill(parts, rows[i], width, row, lines, wide, low, colors)
+            parts["row"].place(x=0, y=(first + i) * row - offset, width=left, height=row)
+            self._fill(parts, rows[i], left, row, lines, wide, low, colors)
         if rows:
             self.message.place_forget()
         else:
@@ -97,7 +104,7 @@ class DownloadsBlock:
     # ------------------------------------------------------------ one song
     def _make_row(self):
         fonts = self.api.fonts()
-        row = tk.Frame(self.block.frame)
+        row = tk.Frame(self.view)
         track = tk.Frame(row)
         return {"row": row, "track": track, "bar": tk.Frame(track),
                 "title": tk.Label(row, font=fonts["normal"], anchor="w", bd=0, padx=0, pady=0),
