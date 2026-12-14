@@ -1,7 +1,7 @@
 {
   "id": "youtube",
   "name": "YouTube",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Finds songs on YouTube and downloads them into your library.",
   "author": "Music Player",
   "min_app_version": "1.18.0",

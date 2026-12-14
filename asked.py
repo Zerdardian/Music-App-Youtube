@@ -22,12 +22,31 @@ LINK = re.compile(r"(?:https?://)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be|spo
 SPOTIFY_TRACK = re.compile(r"(?:^|/)track[/:]([A-Za-z0-9]{22})\b")
 NEAR = 30               # seconds: more difference in length, and it's another version
 WAIT = 60               # seconds for the player to read a new song
-ONE_SONG = "That isn't a link to one song."
-WHOLE = "That's a whole album or playlist. Send a link to one song."
+
+
+class Why(str):
+    """Why a song can't be had, for who asked. code: which reason it is, so that another plugin can say it in its
+    own words ("" for what YouTube said); title, artist: if it's about a song."""
+    code = title = artist = ""
+
+    @classmethod
+    def made(cls, code, text, title="", artist=""):
+        why = cls(text)
+        why.code, why.title, why.artist = code, title, artist
+        return why
+
+
+ONE_SONG = Why.made("not_one", "That isn't a link to one song.")
+WHOLE = Why.made("whole", "That's a whole album or playlist. Send a link to one song.")
+NOT_MUSIC = Why.made("not_music", "That isn't a song on YouTube Music.")
+NOT_YOUTUBE = Why.made("not_youtube", "That song isn't on YouTube.")
+NOT_SPOTIFY = Why.made("not_spotify", "I can't find that song on Spotify.")
+LIVE = Why.made("live", "That's a live stream, or I can't see how long it is.")
+STOPPED = Why.made("stopped", "The download was stopped.")
 
 
 class Problem(Exception):
-    """The text is for who asked."""
+    """The text (or Why) is for who asked."""
 
 
 # ---------------------------------------------------------------- what's behind a link (these take a while)
@@ -54,7 +73,7 @@ def spotify_song(link):
     except OSError:
         raise Problem("Can't reach Spotify right now.") from None
     if song is None:
-        raise Problem("I can't find that song on Spotify.")
+        raise Problem(NOT_SPOTIFY)
     # "Song - 2011 Remaster" there is "Song (2011 Remaster)" elsewhere.
     song["title"] = re.sub(r"\s+-\s+([^-]*\bremaster\w*\b[^-]*)$", r" (\1)", song["title"], flags=re.IGNORECASE)
     return song
@@ -139,7 +158,7 @@ class Asked:
             if error is None:
                 then(result)
             else:
-                request.tell("failed", str(error) if isinstance(error, Problem) else lookup.explain(str(error)))
+                request.tell("failed", error.args[0] if isinstance(error, Problem) else lookup.explain(str(error)))
 
         def quietly():              # (a Problem isn't something for the log)
             try:
@@ -173,9 +192,9 @@ class Asked:
         def found(result):
             wanted, song = result
             if song is None and spotify:
-                request.tell("failed", "That song isn't on YouTube.")
+                request.tell("failed", NOT_YOUTUBE)
             elif song is None and only_music:
-                request.tell("failed", "That isn't a song on YouTube Music.")
+                request.tell("failed", NOT_MUSIC)
             else:
                 if song is None or song is wanted:
                     song = wanted
@@ -230,9 +249,10 @@ class Asked:
         if path and self.api.song(path) is not None:
             request.tell("ready", path)
         elif not song["length"]:
-            request.tell("failed", "That's a live stream, or I can't see how long it is.")
+            request.tell("failed", LIVE)
         elif longest and song["length"] > longest:
-            request.tell("failed", f"{song['title']} is too long: {round(longest / 60)} minutes at most.")
+            request.tell("failed", Why.made("too_long", f"{song['title']} is too long: {round(longest / 60)} minutes at most.",
+                                                  song["title"], song["artist"]))
         elif not self.plugin.folder:
             request.tell("failed", "Songs can't be downloaded yet: no download folder was chosen.")
         else:
@@ -271,7 +291,7 @@ class Asked:
 
     def failed(self, video, why):
         for request in self._take(video):
-            request.tell("failed", why or "The download was stopped.")
+            request.tell("failed", why or STOPPED)
 
     def close(self):
         for video in {r.video for r in self._waiting}:
