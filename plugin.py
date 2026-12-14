@@ -7,6 +7,7 @@
     editor.py   the window to change a song's details and cover
     updates.py  the installed yt-dlp, and updating it
     layout.py   where each song is saved in the download folder
+    block.py    the block with downloads in the player's window
     window.py   the window: Find, Downloads and Settings
 """
 
@@ -15,6 +16,7 @@ import os
 import re
 
 from . import lookup, titles, updates
+from .block import DownloadsBlock
 from .downloads import Downloader
 from .owned import Owned
 from .window import YouTubeWindow
@@ -296,6 +298,7 @@ def activate(api):
     _plugin = YouTube(api)
     _plugin.load_queue()
     api.add_sidebar_item("YouTube", _plugin.open)
+    api.add_block("downloads", "YouTube downloads", lambda block: DownloadsBlock(_plugin, block), place="below", height=118)
 
 
 def deactivate(api):
