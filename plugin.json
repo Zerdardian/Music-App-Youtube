@@ -2,7 +2,7 @@
   "id": "youtube",
   "name": "YouTube",
   "version": "1.0.0",
-  "description": "Find songs on YouTube with a link or a search, and download them into your library.",
+  "description": "Finds songs on YouTube and downloads them into your library.",
   "author": "Music Player",
   "min_app_version": "1.2.4",
   "requires": ["yt_dlp"]
