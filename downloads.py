@@ -276,8 +276,11 @@ class Downloader:
         if self.paused or self.plugin.updating:
             return
         for song in self.plugin.downloads:
-            if len(self.jobs) >= AT_ONCE or not self.plugin.folder:
+            if not self.plugin.folder:
                 break
+            # (One more at once for a song that somebody asked for: those don't wait for the others.)
+            if len(self.jobs) >= AT_ONCE + bool(song.get("asked")):
+                continue
             if song["status"] == "waiting" and song["id"] not in self.jobs:
                 path = self.plugin.owned.video(song["id"])
                 if path:                # this very video is there: never download it twice

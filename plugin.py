@@ -220,26 +220,35 @@ class YouTube:
         else:
             self.window = YouTubeWindow(self)
 
-    def add_downloads(self, songs):
+    def add_downloads(self, songs, first=False):
         """Put songs on the list and start downloading; returns how many are new. A song that's
-        ready or failed can be added again (if its file is still there, that one is used)."""
+        ready or failed can be added again (if its file is still there, that one is used).
+        first: somebody is waiting for them, so they go before the others (also if they're on the list already)."""
         old = {s["id"]: s for s in self.downloads}
-        new = []
+        new, moved = [], []
         for song in songs:
             listed = old.get(song["id"])
             if listed is not None:
+                if listed["status"] == "waiting" and first:
+                    self.downloads.remove(listed)
+                    listed["asked"] = True
+                    moved.append(listed)
+                    continue
                 if listed["status"] in ("waiting", "busy"):
                     continue
                 self.downloads.remove(listed)
-            new.append(dict(song, status="waiting"))
-        self.downloads += new
+            new.append(dict(song, status="waiting", asked=first))
+        at = len(self.downloads)
+        if first:
+            at = next((i for i, s in enumerate(self.downloads) if s["status"] == "waiting" and not s.get("asked")), at)
+        self.downloads[at:at] = moved + new
         for song in new:
             if not song["cover_checked"]:
                 self.find_cover(song)
         if self.window is not None:
             self.window.refresh_downloads()
         self.queue_changed()
-        if new:
+        if new or moved:
             self.downloader.paused = ""
         self.downloader.start()
         return len(new)

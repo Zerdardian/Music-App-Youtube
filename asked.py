@@ -122,6 +122,7 @@ class Request:
     def __init__(self, asked, tell):
         self._asked, self._tell = asked, tell
         self.open, self.video = True, None
+        self.new = False            # is it only downloaded for this? (Not if the user was downloading it already.)
 
     def tell(self, what, value):
         if self.open:
@@ -258,16 +259,19 @@ class Asked:
         else:
             request.video = song["id"]
             self._waiting.append(request)
-            # (new: False if the user was downloading it already)
+            request.new = bool(self.plugin.add_downloads([song], first=True))
             request.tell("found", {"title": song["title"], "artist": song["artist"], "album": song.get("album") or "",
-                                   "new": bool(self.plugin.add_downloads([song]))})
+                                   "new": request.new})
 
     # ------------------------------------------------------------ what the downloader does
     def leave(self, request):
         """Stop a download that nobody waits for anymore."""
         if request in self._waiting:
             self._waiting.remove(request)
-            if not any(r.video == request.video for r in self._waiting):
+            others = [r for r in self._waiting if r.video == request.video]
+            if others:
+                others[0].new = others[0].new or request.new
+            elif request.new:
                 self.plugin.remove_downloads([request.video])
                 if self.plugin.window is not None:
                     self.plugin.window.refresh_downloads()
