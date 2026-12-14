@@ -37,6 +37,10 @@ class Owned:
         self._names = {}            # song_key(title) -> [(artist keys, length, path)]
         self._added = []            # (song, path): downloaded while the list was being made
 
+    @property
+    def busy(self):
+        return self._busy
+
     def refresh(self, done):
         """Make the list again in the background if something changed; then done()."""
         if self._busy or not self.stale:
@@ -115,14 +119,15 @@ class Owned:
         path = self._videos.get(video)
         return path if path and os.path.isfile(path) else None
 
-    def find(self, song):
-        """("same", path), ("maybe", path) or None."""
+    def find(self, song, near=None):
+        """("same", path), ("maybe", path) or None. near: how many seconds a "maybe" may differ in length."""
         path = self.video(song["id"])
         if path:
             return "same", path
         artists = titles.artist_keys(song["artist"])
         found = [(abs((length or 0) - (song["length"] or 0)), path)
-                 for keys, length, path in self._names.get(titles.song_key(song["title"]), ()) if keys & artists]
+                 for keys, length, path in self._names.get(titles.song_key(song["title"]), ()) if keys & artists
+                 and (near is None or not length or not song["length"] or abs(length - song["length"]) <= near)]
         for _difference, path in sorted(found):     # closest in length first
             if os.path.isfile(path):
                 return "maybe", path

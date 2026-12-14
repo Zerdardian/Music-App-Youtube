@@ -323,11 +323,16 @@ class Downloader:
                 self.plugin.downloaded(job.song, value)
                 if song is not None:        # with the names it was saved under
                     song.update({k: job.song[k] for k in ("title", "artist", "album")})
+            elif value:                     # (a cancelled one was told about right away)
+                self.plugin.asked.failed(video, value)
             if song is not None:            # still on the list
                 song["status"], song["detail"] = what, value if what == "failed" else ""
                 self._counts[what] += 1
                 if value in lookup.FOR_ALL:
                     self.paused = value
+                    for other in self.plugin.downloads:     # (nobody keeps waiting for those)
+                        if other["status"] == "waiting":
+                            self.plugin.asked.failed(other["id"], value)
                 self.plugin.status_changed(song)
                 self.plugin.queue_changed()
         self.start()

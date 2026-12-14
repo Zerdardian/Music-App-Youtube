@@ -6,6 +6,7 @@
     owned.py    which songs are there already
     editor.py   the window to change a song's details and cover
     updates.py  the installed yt-dlp, and updating it
+    asked.py    songs that another plugin asks for with a link (requests in Twitch chat)
     layout.py   where each song is saved in the download folder
     block.py    the block with downloads in the player's window
     window.py   the window: Find, Downloads and Settings
@@ -16,6 +17,7 @@ import os
 import re
 
 from . import lookup, titles, updates
+from .asked import Asked
 from .block import DownloadsBlock
 from .downloads import Downloader
 from .owned import Owned
@@ -32,6 +34,7 @@ class YouTube:
         self.downloads = []     # song dicts from lookup.py, plus "status" (see window.STATUS)
         self.downloader = Downloader(self)
         self.owned = Owned(self)
+        self.asked = Asked(self)
         self._places = {}       # playlist name -> {path: its number}, for songs placed this time
         self._spelling = None   # how artists are written in the library; made when needed
         self._cover_queue = []  # (song, callback): waiting for a look on YouTube Music
@@ -245,6 +248,8 @@ class YouTube:
         for video in videos:
             self.downloader.cancel(video)
         self.downloads[:] = [s for s in self.downloads if s["id"] not in videos]
+        for video in videos:
+            self.asked.failed(video, "")
         self.queue_changed()
 
     def fix_artist(self, artist):
@@ -260,6 +265,7 @@ class YouTube:
         """A song is finished: into the library, and its playlist."""
         self.api.add_songs([path])
         self.owned.add(song, path)
+        self.asked.downloaded(song["id"], path)
         if song.get("app_playlist"):
             self.place(song["app_playlist"], [(song.get("number"), path)])
         if self.window is not None:
@@ -305,5 +311,6 @@ def deactivate(api):
     if _plugin is not None:
         if _plugin.window is not None:
             _plugin.window.close()
+        _plugin.asked.close()
         _plugin.downloader.cancel_all()
         _plugin.save_queue()        # what was busy starts again next time

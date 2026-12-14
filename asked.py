@@ -1,0 +1,254 @@
+"""Songs that another plugin asks for with a link, such as requests in Twitch chat. Twitch gets to this with
+api.shared("youtube", "ask").
+
+A link to YouTube: the song is taken from YouTube Music if it's there, because a video often has talking or
+sounds in it. A link to Spotify: only the names and the length come from there (no account needed), and then
+the song is looked up on YouTube. A song that's in the library already isn't downloaded.
+"""
+
+import html
+import json
+import os
+import queue
+import re
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+
+from . import lookup, titles
+
+LINK = re.compile(r"(?:https?://)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be|spotify\.com|spotify\.link)/\S+"
+                  r"|spotify:track:\w+", re.IGNORECASE)
+SPOTIFY_TRACK = re.compile(r"(?:^|/)track[/:]([A-Za-z0-9]{22})\b")
+NEAR = 30               # seconds: more difference in length, and it's another version
+WAIT = 60               # seconds for the player to read a new song
+ONE_SONG = "That isn't a link to one song."
+
+
+class Problem(Exception):
+    """The text is for who asked."""
+
+
+# ---------------------------------------------------------------- what's behind a link (these take a while)
+def _page(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"})
+    with urllib.request.urlopen(request, timeout=15) as reply:
+        return reply.geturl(), reply.read(3_000_000).decode("utf-8", "replace")
+
+
+def spotify_song(link):
+    """{"title", "artist", "length"} of a link to a song on Spotify."""
+    try:
+        if "spotify.link/" in link.lower():             # a short one: it goes on to the real one
+            link, text = _page("https://spotify.link/" + link.split("/")[-1])
+            found = SPOTIFY_TRACK.search(link) or SPOTIFY_TRACK.search(text)
+        else:
+            found = SPOTIFY_TRACK.search(link.split(":", 1)[1] if link.lower().startswith("spotify:") else link)
+        if not found:
+            raise Problem(ONE_SONG)
+        song = _embedded(_page("https://open.spotify.com/embed/track/" + found[1])[1]) \
+            or _described(_page("https://open.spotify.com/track/" + found[1])[1])
+    except urllib.error.HTTPError:
+        song = None
+    except OSError:
+        raise Problem("Can't reach Spotify right now.") from None
+    if song is None:
+        raise Problem("I can't find that song on Spotify.")
+    # "Song - 2011 Remaster" there is "Song (2011 Remaster)" elsewhere.
+    song["title"] = re.sub(r"\s+-\s+([^-]*\bremaster\w*\b[^-]*)$", r" (\1)", song["title"], flags=re.IGNORECASE)
+    return song
+
+
+def _embedded(page):
+    found = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.DOTALL)
+    try:
+        song = json.loads(found[1])["props"]["pageProps"]["state"]["data"]["entity"]
+        artist = ", ".join(a["name"] for a in song["artists"])
+        return {"title": song["name"], "artist": artist, "length": song["duration"] / 1000} if artist else None
+    except (TypeError, KeyError, ValueError):
+        return None
+
+
+def _described(page):
+    """The same from the ordinary page, in case the other one changes."""
+    def about(name):
+        found = re.search(rf'<meta (?:property|name)="{name}" content="([^"]*)"', page)
+        return html.unescape(found[1]) if found else ""
+    title, artist, length = about("og:title"), about("music:musician_description"), about("music:duration")
+    return {"title": title, "artist": artist, "length": int(length)} if title and artist and length.isdigit() else None
+
+
+def _look(kind, value):
+    """Everything yt-dlp finds."""
+    results, songs = queue.Queue(), []
+    looking = lookup.Lookup(kind, value, results)
+    while True:
+        try:
+            what, _lookup, found = results.get(timeout=60)
+        except queue.Empty:
+            looking.cancel()
+            raise Problem("YouTube takes too long to answer.") from None
+        if what == "done":
+            if not songs:
+                raise Problem(found or "This video isn't available (anymore).")
+            return songs
+        songs.append(found)
+
+
+class Request:
+    """One song someone asked for. tell(what, value) is called on the app's thread: maybe "found" (title, artist;
+    it's going to be downloaded), and then once "ready" (the path in the library) or "failed" (why)."""
+
+    def __init__(self, asked, tell):
+        self._asked, self._tell = asked, tell
+        self.open, self.video = True, None
+
+    def tell(self, what, value):
+        if self.open:
+            self.open = what == "found"
+            self._tell(what, value)
+
+    def cancel(self):
+        """Not wanted anymore."""
+        self.open = False
+        self._asked.leave(self)
+
+
+class Asked:
+    def __init__(self, plugin):
+        self.plugin, self.api = plugin, plugin.api
+        self._waiting = []          # Requests whose song is being downloaded
+        self.api.share("ask", self.ask)
+
+    def ask(self, text, tell, only_music=True, longest=0):
+        """text: something with a link in it. only_music: only what YouTube Music has as a song. longest: in
+        seconds (0: no limit). Returns a Request, or None if there's no link to YouTube or Spotify."""
+        link = LINK.search(text)
+        if link is None:
+            return None
+        request = Request(self, tell)
+        self._look_up(request, link[0], only_music, longest)
+        return request
+
+    def _later(self, request, work, then):
+        """then(what work() returned), unless that went wrong."""
+        def done(result, error):
+            if not request.open:
+                return
+            if error is None:
+                then(result)
+            else:
+                request.tell("failed", str(error) if isinstance(error, Problem) else lookup.explain(str(error)))
+
+        def quietly():              # (a Problem isn't something for the log)
+            try:
+                return work(), None
+            except Problem as exc:
+                return None, exc
+        self.api.run_in_background(quietly, lambda result, error: done(*result) if error is None else done(None, error))
+
+    def _look_up(self, request, link, only_music, longest):
+        spotify = "spotify" in (urlsplit(link if "://" in link else "https://" + link).hostname or "spotify")
+
+        def details():
+            if spotify:
+                return spotify_song(link)
+            kind, value, _playlist = lookup.parse(link)
+            if kind != "video":
+                raise Problem(ONE_SONG)
+            return _look("video", value)[0]
+
+        def on_music(wanted):
+            if not spotify:
+                wanted = self.plugin.tidy(wanted)
+            self._later(request, lambda: (wanted, self._find(wanted, spotify, only_music)), found)
+
+        def found(result):
+            wanted, song = result
+            if song is None and spotify:
+                request.tell("failed", "That song isn't on YouTube.")
+            elif song is None and only_music:
+                request.tell("failed", "That isn't a song on YouTube Music.")
+            else:
+                song = self.plugin.tidy(song) if song is not None else wanted
+                self._when_known(lambda: request.open and self._get(request, song, longest))
+        self._later(request, details, on_music)
+
+    def _find(self, wanted, spotify, only_music):
+        """The song to download, or None."""
+        def near(songs, seconds):
+            return [s for s in songs if not wanted["length"] or not s["length"]
+                    or abs(s["length"] - wanted["length"]) <= seconds]
+        names = f"{wanted['artist']} {wanted['title']}"
+        songs = lookup.search_music(names)
+        this = next((s for s in songs if s["id"] == wanted.get("id")), None)
+        # (a music video can have a long beginning or end)
+        song = this or lookup.best_match({"album": "", **wanted}, near(songs, NEAR if spotify else 4 * NEAR))
+        if song is None and spotify and not only_music:
+            videos = near(_look("search", names), NEAR)
+            for video in videos:
+                video["artist"], video["title"] = titles.split(video["title"], video["artist"])
+            song = next((v for v in videos if titles.same_song(wanted, v)), None)
+        return song
+
+    def _when_known(self, then, tries=150):
+        """As soon as the plugin knows which songs are there already."""
+        owned = self.plugin.owned
+        owned.refresh(lambda: None)
+        if tries and (owned.busy or not owned.ready):
+            self.api.after(200, lambda: self._when_known(then, tries - 1))
+        else:
+            then()
+
+    def _get(self, request, song, longest):
+        there = self.plugin.owned.find(song, NEAR)
+        path = there and os.path.normpath(there[1])
+        if path and self.api.song(path) is not None:
+            request.tell("ready", path)
+        elif not song["length"]:
+            request.tell("failed", "That's a live stream, or I can't see how long it is.")
+        elif longest and song["length"] > longest:
+            request.tell("failed", f"{song['title']} is too long: {round(longest / 60)} minutes at most.")
+        elif not self.plugin.folder:
+            request.tell("failed", "Songs can't be downloaded yet: no download folder was chosen.")
+        else:
+            request.video = song["id"]
+            self._waiting.append(request)
+            request.tell("found", {"title": song["title"], "artist": song["artist"]})
+            self.plugin.add_downloads([song])
+
+    # ------------------------------------------------------------ what the downloader does
+    def leave(self, request):
+        """Stop a download that nobody waits for anymore."""
+        if request in self._waiting:
+            self._waiting.remove(request)
+            if not any(r.video == request.video for r in self._waiting):
+                self.plugin.remove_downloads([request.video])
+                if self.plugin.window is not None:
+                    self.plugin.window.refresh_downloads()
+
+    def _take(self, video):
+        requests = [r for r in self._waiting if r.video == video]
+        self._waiting = [r for r in self._waiting if r.video != video]
+        return requests
+
+    def downloaded(self, video, path, tries=WAIT * 5):
+        """It's ready as soon as the player has read it too."""
+        if not any(r.video == video for r in self._waiting):
+            return
+        path = os.path.normpath(path)
+        if self.api.song(path) is not None:
+            for request in self._take(video):
+                request.tell("ready", path)
+        elif tries:
+            self.api.after(200, lambda: self.downloaded(video, path, tries - 1))
+        else:
+            self.failed(video, "The player can't read that song.")
+
+    def failed(self, video, why):
+        for request in self._take(video):
+            request.tell("failed", why or "The download was stopped.")
+
+    def close(self):
+        for video in {r.video for r in self._waiting}:
+            self.failed(video, "")
