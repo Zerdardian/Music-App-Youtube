@@ -116,7 +116,7 @@ def _look(kind, value):
 
 
 class Request:
-    """One song someone asked for. tell(what, value) is called on the app's thread: maybe "found" (title, artist, album;
+    """One song someone asked for. tell(what, value) is called on the app's thread: maybe "found" (title, artist, album, new;
     it's going to be downloaded), and then once "ready" (the path in the library) or "failed" (why)."""
 
     def __init__(self, asked, tell):
@@ -258,8 +258,9 @@ class Asked:
         else:
             request.video = song["id"]
             self._waiting.append(request)
-            request.tell("found", {"title": song["title"], "artist": song["artist"], "album": song.get("album") or ""})
-            self.plugin.add_downloads([song])
+            # (new: False if the user was downloading it already)
+            request.tell("found", {"title": song["title"], "artist": song["artist"], "album": song.get("album") or "",
+                                   "new": bool(self.plugin.add_downloads([song]))})
 
     # ------------------------------------------------------------ what the downloader does
     def leave(self, request):
