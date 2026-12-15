@@ -9,7 +9,7 @@
     asked.py    songs that another plugin asks for with a link (requests in Twitch chat)
     layout.py   where each song is saved in the download folder
     block.py    the block with downloads in the player's window
-    window.py   the window: Find, Downloads and Settings
+    window.py   the tool in the Tools panel: Find and Downloads
 """
 
 import json
@@ -26,7 +26,7 @@ from .window import YouTubeWindow
 
 
 class YouTube:
-    """What stays while the plugin is on, also when its window is closed."""
+    """What stays while the plugin is on, also when its tool isn't made yet."""
 
     def __init__(self, api):
         self.api = api
@@ -83,6 +83,7 @@ class YouTube:
 
     def queue_changed(self):
         """Save the list, in a moment (a lot can change at once)."""
+        self.show_count()
         if not self._saving:
             self._saving = True
             self.api.after(400, self.save_queue)
@@ -217,10 +218,18 @@ class YouTube:
 
     # ------------------------------------------------------------ window and list
     def open(self):
-        if self.window is not None:
-            self.window.lift()
-        else:
-            self.window = YouTubeWindow(self)
+        """The tool in the player's Tools panel."""
+        self.api.open_tool()
+
+    def make_tool(self, host):
+        self.window = YouTubeWindow(self, host)
+        return self.window
+
+    def show_count(self):
+        """How many songs are still to be downloaded: next to the tool's name and on the Tools button."""
+        host = self.api.tool()
+        if host is not None:
+            host.set_count(sum(s["status"] in ("waiting", "busy") for s in self.downloads))
 
     def make_settings(self, host):
         self.settings_page = SettingsPage(self, host)
@@ -273,6 +282,7 @@ class YouTube:
         return self._spelling.fix(artist)
 
     def status_changed(self, song):
+        self.show_count()
         if self.window is not None:
             self.window.update_status(song)
 
@@ -318,7 +328,8 @@ def activate(api):
     global _plugin
     _plugin = YouTube(api)
     _plugin.load_queue()
-    api.add_sidebar_item("YouTube", _plugin.open)
+    api.add_tool("YouTube", _plugin.make_tool)
+    _plugin.show_count()
     api.add_settings(["YouTube"], _plugin.make_settings)
     api.add_block("downloads", "YouTube downloads", lambda block: DownloadsBlock(_plugin, block), place="below", height=118)
 

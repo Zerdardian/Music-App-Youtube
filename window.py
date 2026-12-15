@@ -1,4 +1,4 @@
-"""The YouTube window: Find and Downloads, in a sidebar on the left. (Its settings are in the player's Settings.)"""
+"""The YouTube tool in the player's Tools panel: Find and Downloads. (Its settings are in the player's Settings.)"""
 
 import queue
 import subprocess
@@ -38,8 +38,8 @@ def plural(n, word="song"):
 class YouTubeWindow:
     last_clipboard = None               # a copied link is only filled in once
 
-    def __init__(self, plugin):
-        self.plugin = plugin
+    def __init__(self, plugin, host):
+        self.plugin, self.host = plugin, host
         self.api = api = plugin.api
         colors = api.colors()
         self.results = queue.Queue()
@@ -57,31 +57,20 @@ class YouTubeWindow:
         self._kind = self._value = None
         self._whole = None              # the playlist the shown song is part of
 
-        win = self.win = api.open_window("YouTube", "1080x660")
-        win.minsize(820, 460)
-        win.transient(api.root)
-        win.protocol("WM_DELETE_WINDOW", self.close)
-        win.bind("<Escape>", lambda e: self.close())
-        win.bind("<Control-f>", lambda e: self._focus_entry())
+        win = self.win = host.frame
         self.blank = ImageTk.PhotoImage(Image.new("RGB", (COVER, COVER), colors["TRACK_BG"]), master=win)
         ttk.Style().configure("YouTube.Treeview", rowheight=COVER + 8)
 
-        side = ttk.Frame(win, style="Side.TFrame", width=190)
-        side.pack(side="left", fill="y")
-        side.pack_propagate(False)
-        ttk.Label(side, text="YOUTUBE", style="SideHead.TLabel", padding=(16, 18, 0, 6)).pack(anchor="w")
-        self.nav = tk.Listbox(side, height=len(PAGES), bg=colors["PANEL"], fg=colors["FG"],
-                              selectbackground=colors["TRACK_BG"], selectforeground=colors["ACCENT"],
-                              activestyle="none", borderwidth=0, highlightthickness=0,
-                              font=("Segoe UI", 10), exportselection=False)
-        self.nav.pack(fill="x", padx=8)
-        self.nav.bind("<<ListboxSelect>>", self._on_nav)
-
-        right = ttk.Frame(win)
-        right.pack(side="left", fill="both", expand=True)
-        self.title_label = ttk.Label(right, text="", style="View.TLabel", padding=(26, 14, 0, 4))
-        self.title_label.pack(anchor="w")
-        holder = ttk.Frame(right, padding=(26, 6, 22, 18))
+        # Find and Downloads, side by side as two buttons; the settings are in the player's Settings
+        switch = ttk.Frame(win)
+        switch.pack(fill="x")
+        self.page_buttons = [ttk.Button(switch, text=name, style="Sort.Main.TButton", takefocus=0, cursor="hand2",
+                                        command=lambda i=i: self.show_page(i)) for i, name in enumerate(PAGES[:2])]
+        for button in self.page_buttons:
+            button.pack(side="left", padx=(0, 4))
+        ttk.Button(switch, text="⚙  Settings  ›", style="Sort.Main.TButton", takefocus=0, cursor="hand2",
+                   command=lambda: self.show_page(2)).pack(side="right")
+        holder = ttk.Frame(win, padding=(0, 12, 0, 0))
         holder.pack(fill="both", expand=True)
         self.pages = [ttk.Frame(holder) for _ in PAGES[:2]]
         self._build_find(self.pages[0], colors)
@@ -96,22 +85,14 @@ class YouTubeWindow:
     # ------------------------------------------------------------ pages
     def show_page(self, index):
         if index == 2:                  # (that's in the player's Settings)
-            self.nav.selection_clear(0, "end")
-            self.nav.selection_set(self.page)
             self.api.open_settings()
             return
         for page in self.pages:
             page.pack_forget()
         self.page = index
         self.pages[index].pack(fill="both", expand=True)
-        self.title_label.configure(text=PAGES[index])
-        self.nav.selection_clear(0, "end")
-        self.nav.selection_set(index)
-
-    def _on_nav(self, event=None):
-        chosen = self.nav.curselection()
-        if chosen:
-            self.show_page(chosen[0])
+        for i, button in enumerate(self.page_buttons):
+            button.configure(style="SortOn.Main.TButton" if i == index else "Sort.Main.TButton")
 
     @staticmethod
     def _table(parent, columns, selectmode):
@@ -127,7 +108,17 @@ class YouTubeWindow:
         for i, (name, heading, width, stretch) in enumerate(columns):
             column = name if i else "#0"
             tree.heading(column, text=heading, anchor="w")
-            tree.column(column, width=width, minwidth=min(width, 60), stretch=stretch, anchor="w")
+            tree.column(column, width=width, minwidth=min(width, 50), stretch=stretch, anchor="w")
+
+        def fit(event):
+            """The columns that can stretch share what's left of the width, so the table always fits the
+            Tools panel."""
+            fixed = sum(w for _n, _h, w, s in columns if not s)
+            grow = [(n if i else "#0", w) for i, (n, _h, w, s) in enumerate(columns) if s]
+            room, wanted = max(0, event.width - fixed - 2), sum(w for _c, w in grow)
+            for column, width in grow:
+                tree.column(column, width=max(50, room * width // max(1, wanted)))
+        tree.bind("<Configure>", fit, add="+")
         return tree
 
     def _build_find(self, page, colors):
@@ -174,9 +165,10 @@ class YouTubeWindow:
             bottom, text="Also make it a playlist in the player", variable=self.playlist_var, takefocus=0,
             command=self._playlist_box_changed)
 
-        self.tree = self._table(page, [("song", "", 110, False), ("title", "TITLE", 250, True),
-                                       ("artist", "ARTIST", 130, True), ("album", "ALBUM", 140, True), ("length", "LENGTH", 65, False),
-                                       ("have", "IN YOUR LIBRARY", 135, False)],
+        # (narrow, for the Tools panel: the columns that can, grow along when it's made wider)
+        self.tree = self._table(page, [("song", "", 84, False), ("title", "TITLE", 180, True),
+                                       ("artist", "ARTIST", 100, True), ("album", "ALBUM", 100, True), ("length", "LENGTH", 58, False),
+                                       ("have", "IN YOUR LIBRARY", 125, False)],
                                 "browse")
         self.tree.tag_configure("heading", font=("Segoe UI", 8, "bold"))
         self.tree.bind("<Button-1>", self._on_click)
@@ -184,6 +176,7 @@ class YouTubeWindow:
         self.tree.bind("<Button-3>", self._on_right_click)
         self.tree.bind("<space>", self._on_space)
         self.tree.bind("<Return>", lambda e: self.add_ticked())
+        self.tree.bind("<Control-f>", lambda e: self._focus_entry())
         self._update_ticks()
 
     def _fill_add_to(self):
@@ -206,8 +199,8 @@ class YouTubeWindow:
         self.retry_button = ttk.Button(bottom, text="Try again", style="Accent.TButton", takefocus=0,
                                        command=self.retry)
         self.retry_button.pack(side="right")
-        self.down_tree = self._table(page, [("song", "", 80, False), ("title", "TITLE", 270, True),
-                                            ("artist", "ARTIST", 130, True), ("status", "STATUS", 250, False)],
+        self.down_tree = self._table(page, [("song", "", 64, False), ("title", "TITLE", 200, True),
+                                            ("artist", "ARTIST", 110, True), ("status", "STATUS", 220, True)],
                                      "extended")
         self.down_tree.bind("<Double-Button-1>", lambda e: self.edit(self.down_tree.identify_row(e.y)))
         self.down_tree.bind("<Button-3>", self._on_right_click)
@@ -570,11 +563,7 @@ class YouTubeWindow:
                                     else "Try again")
         self.retry_button.state(["!disabled" if counts["failed"] or paused and counts["waiting"] else "disabled"])
         to_do = counts["waiting"] + counts["busy"]
-        labels = ("  ⌕   Find", "  ↓   Downloads" + (f"  ({to_do})" if to_do else ""), "  ⚙   Settings  ›")
-        if self.nav.get(0, "end") != labels:
-            self.nav.delete(0, "end")
-            self.nav.insert("end", *labels)
-            self.nav.selection_set(self.page)
+        self.page_buttons[1].configure(text="Downloads" + (f"  ({to_do})" if to_do else ""))
 
     def remove_selected(self):
         """Also stops the ones that are being downloaded."""
@@ -632,14 +621,18 @@ class YouTubeWindow:
                     if song["cover"] == url and tree.exists(song["id"]):
                         tree.item(song["id"], image=photo)
 
-    # ------------------------------------------------------------ window
-    def lift(self):
-        if self.win.state() == "iconic":
-            self.win.deiconify()
-        self.win.lift()
-        if self._paste_link():
+    # ------------------------------------------------------------ in the Tools panel
+    def shown(self):
+        """The panel shows this tool (again): a link that was copied meanwhile is filled in."""
+        if self._paste_link() or self.page == 0:
             self._focus_entry()
-        self.win.focus_force()
+
+    def lift(self):
+        self.host.show()
+
+    def closed(self):
+        """Taken away: the plugin is turned off."""
+        self.close()
 
     def close(self):
         if self.win is None:

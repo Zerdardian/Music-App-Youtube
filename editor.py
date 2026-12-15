@@ -28,7 +28,7 @@ class Editor:
 
         win = self.win = api.open_window("Edit song", "620x360")
         win.resizable(False, False)
-        win.transient(window.win)
+        win.transient(window.win.winfo_toplevel())
         win.bind("<Escape>", lambda e: self.close())
         win.bind("<Return>", lambda e: self.save())
         win.protocol("WM_DELETE_WINDOW", self.close)
