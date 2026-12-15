@@ -21,6 +21,7 @@ from .asked import Asked
 from .block import DownloadsBlock
 from .downloads import Downloader
 from .owned import Owned
+from .settings import SettingsPage
 from .window import YouTubeWindow
 
 
@@ -30,6 +31,7 @@ class YouTube:
     def __init__(self, api):
         self.api = api
         self.window = None
+        self.settings_page = None   # its page in Settings, while that's open
         self.updating = False   # yt-dlp is being updated: nothing may use it
         self.downloads = []     # song dicts from lookup.py, plus "status" (see window.STATUS)
         self.downloader = Downloader(self)
@@ -119,8 +121,8 @@ class YouTube:
         def done(version, error):
             self.updating = False
             self.api.log(f"yt-dlp updated to {version}" if error is None else f"updating yt-dlp failed: {error}")
-            if self.window is not None:
-                self.window.updated(version, error)
+            if self.settings_page is not None:
+                self.settings_page.updated(version, error)
             self.downloader.start()
         self.api.run_in_background(updates.update, done)
 
@@ -220,6 +222,10 @@ class YouTube:
         else:
             self.window = YouTubeWindow(self)
 
+    def make_settings(self, host):
+        self.settings_page = SettingsPage(self, host)
+        return self.settings_page
+
     def add_downloads(self, songs, first=False):
         """Put songs on the list and start downloading; returns how many are new. A song that's
         ready or failed can be added again (if its file is still there, that one is used).
@@ -313,6 +319,7 @@ def activate(api):
     _plugin = YouTube(api)
     _plugin.load_queue()
     api.add_sidebar_item("YouTube", _plugin.open)
+    api.add_settings(["YouTube"], _plugin.make_settings)
     api.add_block("downloads", "YouTube downloads", lambda block: DownloadsBlock(_plugin, block), place="below", height=118)
 
 

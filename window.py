@@ -1,17 +1,17 @@
-"""The YouTube window: like Settings, with the pages in a sidebar on the left."""
+"""The YouTube window: Find and Downloads, in a sidebar on the left. (Its settings are in the player's Settings.)"""
 
-import os
 import queue
 import subprocess
 import tkinter as tk
 import webbrowser
 from collections import Counter
-from tkinter import filedialog, messagebox, ttk
+from tkinter import ttk
 
 from PIL import Image, ImageTk
 
-from . import layout, lookup, updates
+from . import lookup
 from .editor import Editor
+from .settings import ask_folder
 
 COVER = 44
 PAGES = ("Find", "Downloads", "Settings")
@@ -83,10 +83,9 @@ class YouTubeWindow:
         self.title_label.pack(anchor="w")
         holder = ttk.Frame(right, padding=(26, 6, 22, 18))
         holder.pack(fill="both", expand=True)
-        self.pages = [ttk.Frame(holder) for _ in PAGES]
+        self.pages = [ttk.Frame(holder) for _ in PAGES[:2]]
         self._build_find(self.pages[0], colors)
         self._build_downloads(self.pages[1])
-        self._build_settings(self.pages[2])
         self.page = 0
         self.refresh_downloads()
         self._paste_link()
@@ -96,11 +95,14 @@ class YouTubeWindow:
 
     # ------------------------------------------------------------ pages
     def show_page(self, index):
+        if index == 2:                  # (that's in the player's Settings)
+            self.nav.selection_clear(0, "end")
+            self.nav.selection_set(self.page)
+            self.api.open_settings()
+            return
         for page in self.pages:
             page.pack_forget()
         self.page = index
-        if index == 2:
-            self.check_ytdlp()
         self.pages[index].pack(fill="both", expand=True)
         self.title_label.configure(text=PAGES[index])
         self.nav.selection_clear(0, "end")
@@ -210,119 +212,6 @@ class YouTubeWindow:
         self.down_tree.bind("<Double-Button-1>", lambda e: self.edit(self.down_tree.identify_row(e.y)))
         self.down_tree.bind("<Button-3>", self._on_right_click)
         self.down_tree.bind("<Delete>", lambda e: self.remove_selected())
-
-    def _build_settings(self, page):
-        ttk.Label(page, text="STANDARD DOWNLOAD FOLDER", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
-        self.folder_label = ttk.Label(page, wraplength=600, justify="left")
-        self.folder_label.pack(anchor="w")
-        buttons = ttk.Frame(page, padding=(0, 10, 0, 0))
-        buttons.pack(anchor="w")
-        self.choose_button = ttk.Button(buttons, takefocus=0, command=self.choose_folder)
-        self.choose_button.pack(side="left")
-        self.open_button = ttk.Button(buttons, text="Open folder", takefocus=0, command=self.open_folder)
-        self.open_button.pack(side="left", padx=8)
-        self.suggest_button = ttk.Button(page, takefocus=0,
-                                         command=lambda: self._set_folder(self.plugin.suggested_folder()))
-        self.folder_warning = ttk.Label(page, style="Muted.TLabel", wraplength=600, justify="left", text=(
-            "This folder isn't in one of your music folders. Downloaded songs are still added to your "
-            "library, but other songs you put there aren't."))
-        self.layout_head = ttk.Label(page, text="HOW SONGS ARE SAVED", style="Section.TLabel")
-        self.layout_head.pack(anchor="w", pady=(22, 6))
-        table = ttk.Frame(page)
-        table.pack(anchor="w")
-        for row, (what, details) in enumerate((
-                ("From an album", dict(title="One More Time", artist="Daft Punk", album="Discovery", track=1)),
-                ("Without an album", dict(title="Machine Love", artist="Jamie Paige")),
-                ("From a playlist", dict(title="Snowman", artist="Sia", playlist="Christmas", number=2, count=120)))):
-            ttk.Label(table, text=what).grid(row=row, column=0, sticky="w", pady=2)
-            ttk.Label(table, text=layout.song_path("", **details), style="Muted.TLabel").grid(
-                row=row, column=1, sticky="w", padx=(18, 0))
-        ttk.Label(page, text="YT-DLP", style="Section.TLabel").pack(anchor="w", pady=(22, 6))
-        ttk.Label(page, style="Muted.TLabel", wraplength=600, justify="left", text=(
-            "The program that gets songs from YouTube. YouTube changes often: if searching or "
-            "downloading stops working, update it.")).pack(anchor="w")
-        line = ttk.Frame(page, padding=(0, 8, 0, 0))
-        line.pack(anchor="w")
-        self.update_button = ttk.Button(line, text="Update", takefocus=0, command=self.update_ytdlp)
-        self.update_button.pack(side="left")
-        self.update_label = ttk.Label(line, text="")
-        self.update_label.pack(side="left", padx=(12, 0))
-        self._update_checked = False
-        self.refresh_settings()
-
-    # ------------------------------------------------------------ yt-dlp
-    def check_ytdlp(self):
-        """Once, when Settings is opened."""
-        if self._update_checked:
-            return
-        self._update_checked = True
-        self.update_label.configure(text="Checking the version…")
-        self.update_button.state(["disabled"])
-        self.api.run_in_background(updates.check, self._checked)
-
-    def _checked(self, result, error):
-        if self.win is None or self.plugin.updating:
-            return
-        if error is not None:
-            text, newer = f"Can't check it: {error}", True
-        else:
-            have, newer = result
-            text = f"Version {have}. " + (f"Version {newer} is available." if newer else
-                                          "That's the newest." if newer is None else "Can't check for a newer one now.")
-        self.update_label.configure(text=text)
-        self.update_button.state(["disabled" if error is None and newer is None else "!disabled"])
-
-    def update_ytdlp(self):
-        if self.plugin.downloader.jobs or self.lookups:
-            self.update_label.configure(text="Wait until searching and downloading is finished.")
-            return
-        self.update_label.configure(text="Updating… this can take a minute.")
-        self.update_button.state(["disabled"])
-        self.plugin.update_ytdlp()
-
-    def updated(self, version, error):
-        if error is None:
-            self.update_label.configure(text=f"Updated to version {version}.")
-        else:
-            self.update_label.configure(text="Updating didn't work. The details are in the plugin log.")
-            self.update_button.state(["!disabled"])
-
-    # ------------------------------------------------------------ settings
-    def refresh_settings(self):
-        folder = self.plugin.folder
-        self.folder_label.configure(text=folder or "Not chosen yet. Choose where your downloads should go.")
-        self.choose_button.configure(text="Change…" if folder else "Choose a folder…")
-        self.open_button.state(["!disabled" if folder else "disabled"])
-        self.suggest_button.pack_forget()
-        self.folder_warning.pack_forget()
-        if not folder:
-            self.suggest_button.configure(text=f"Use {self.plugin.suggested_folder()}")
-            self.suggest_button.pack(anchor="w", pady=(8, 0), before=self.layout_head)
-        elif not self.plugin.in_library():
-            self.folder_warning.pack(anchor="w", pady=(10, 0), before=self.layout_head)
-
-    def choose_folder(self):
-        """Ask for the download folder. False: cancelled."""
-        start = self.plugin.folder or self.plugin.suggested_folder()
-        while not os.path.isdir(start) and os.path.dirname(start) != start:
-            start = os.path.dirname(start)      # it's only made at the first download
-        folder = filedialog.askdirectory(parent=self.win, title="Where should downloaded songs go?",
-                                         initialdir=start)
-        if folder:
-            self._set_folder(os.path.normpath(folder))
-        return bool(folder)
-
-    def _set_folder(self, folder):
-        self.plugin.change(folder=folder)
-        self.refresh_settings()
-
-    def open_folder(self):
-        folder = self.plugin.folder
-        if os.path.isdir(folder):
-            os.startfile(folder)
-        else:
-            messagebox.showinfo("YouTube", "This folder doesn't exist yet. It's made when you "
-                                "download the first song.", parent=self.win)
 
     # ------------------------------------------------------------ find
     def _focus_entry(self):
@@ -620,7 +509,7 @@ class YouTubeWindow:
         ready = self._from_library()
         if not chosen and not ready:
             return
-        if chosen and not self.plugin.folder and not self.choose_folder():      # the first time
+        if chosen and not self.plugin.folder and not ask_folder(self.plugin, self.win):      # the first time
             self.status.configure(text="Choose a download folder first.")
             return
         text = ""
@@ -681,7 +570,7 @@ class YouTubeWindow:
                                     else "Try again")
         self.retry_button.state(["!disabled" if counts["failed"] or paused and counts["waiting"] else "disabled"])
         to_do = counts["waiting"] + counts["busy"]
-        labels = ("  ⌕   Find", "  ↓   Downloads" + (f"  ({to_do})" if to_do else ""), "  ⚙   Settings")
+        labels = ("  ⌕   Find", "  ↓   Downloads" + (f"  ({to_do})" if to_do else ""), "  ⚙   Settings  ›")
         if self.nav.get(0, "end") != labels:
             self.nav.delete(0, "end")
             self.nav.insert("end", *labels)

@@ -1,9 +1,9 @@
 {
   "id": "youtube",
   "name": "YouTube",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "description": "Finds songs on YouTube and downloads them into your library.",
   "author": "Music Player",
-  "min_app_version": "1.18.0",
+  "min_app_version": "1.18.3",
   "requires": ["yt_dlp"]
 }
