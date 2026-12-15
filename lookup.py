@@ -16,7 +16,7 @@ import threading
 import urllib.request
 from urllib.parse import parse_qs, urlsplit
 
-from .titles import key, same_song, song_key
+from .titles import artist_keys, key, same_song, song_key
 
 SEARCH_RESULTS = 15     # on regular YouTube; YouTube Music gives 20
 MIX_SONGS = 25          # mixes ("radio") never end
@@ -163,6 +163,27 @@ class Lookup:
         return song
 
 
+class Failed(Exception):
+    """Looking something up didn't work; the text is for the user."""
+
+
+def look_all(kind, value, wait=60):
+    """Everything yt-dlp finds, at once (for a background thread). Raises Failed."""
+    results, songs = queue.Queue(), []
+    looking = Lookup(kind, value, results)
+    while True:
+        try:
+            what, _lookup, found = results.get(timeout=wait)
+        except queue.Empty:
+            looking.cancel()
+            raise Failed("YouTube takes too long to answer.") from None
+        if what == "done":
+            if not songs:
+                raise Failed(found or "This video isn't available (anymore).")
+            return songs
+        songs.append(found)
+
+
 def _find(data, wanted):
     """Every value of `wanted`, anywhere in YouTube's deeply nested answer."""
     if isinstance(data, dict):
@@ -191,6 +212,32 @@ def search_music(text):
     data = _ask_music("search", query=text, params=MusicSearch.ONLY_SONGS)
     songs = (MusicSearch._song(row) for row in _find(data, "musicResponsiveListItemRenderer"))
     return [song for song in songs if song is not None]
+
+
+def find_album(name, artist):
+    """The link to this album on YouTube Music (a playlist), or None. The same name, and the same artist if
+    there's one like that."""
+    data = _ask_music("search", query=f"{artist} {name}".strip(), params=MusicSearch.ONLY_ALBUMS)
+    wanted, artists, best = key(name), artist_keys(artist), None
+    for row in _find(data, "musicResponsiveListItemRenderer"):
+        try:
+            title, about = (_text(column["musicResponsiveListItemFlexColumnRenderer"]["text"])
+                            for column in row["flexColumns"][:2])
+        except (KeyError, TypeError, ValueError):
+            continue
+        album_id = next((i for i in _find(row.get("navigationEndpoint"), "browseId") if str(i).startswith("MPREb")), None)
+        found = key(title)
+        if not album_id or not found or not wanted or (found != wanted and found not in wanted and wanted not in found):
+            continue
+        by = about.split("•")[1] if about.count("•") >= 1 else ""
+        score = (found == wanted) * 2 + bool(artists & artist_keys(by))
+        if best is None or score > best[0]:
+            best = score, album_id
+    if best is None:
+        return None
+    data = _ask_music("browse", browseId=best[1])
+    playlist = next((p for p in _find(data, "playlistId") if str(p).startswith("OLAK5uy")), None)
+    return f"https://www.youtube.com/playlist?list={playlist}" if playlist else None
 
 
 def music_kind(video):
@@ -240,6 +287,7 @@ class MusicSearch:
     URL = "https://music.youtube.com/youtubei/v1/"
     CLIENT = {"clientName": "WEB_REMIX", "clientVersion": "1.20261201.01.00", "hl": "en"}
     ONLY_SONGS = "EgWKAQIIAWoKEAkQBRAKEAMQBA=="
+    ONLY_ALBUMS = "EgWKAQIYAWoKEAkQBRAKEAMQBA=="
     left_out = 0
 
     def __init__(self, text, results):

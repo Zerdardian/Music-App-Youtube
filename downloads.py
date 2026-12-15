@@ -2,7 +2,11 @@
 
 A song is fetched and made into an MP3 by yt-dlp and ffmpeg in a temporary folder,
 gets its details and cover, and only then moves to its place in the download
-folder (see layout.py). So there's never half a song in the library.
+folder (see layout.py), or into the folder of an album in the library that it
+completes. So there's never half a song in the library.
+
+Parts of a music video that aren't the song (talking, an intro, sponsors) can be cut
+out with SponsorBlock: parts that other people marked. yt-dlp does that too.
 """
 
 import io
@@ -37,17 +41,46 @@ class Problem(Exception):
     """Something went wrong; the text is for the user."""
 
 
+class NoSponsorBlock(Exception):
+    """SponsorBlock didn't answer: the song is fetched without cutting."""
+
+
+# The parts that can be cut out, as SponsorBlock calls them: what's ticked in Settings -> its categories.
+CUTS = {"talking": ("music_offtopic",), "intro": ("intro",), "outro": ("outro",),
+        "sponsors": ("sponsor", "selfpromo", "interaction")}
+CUT_WORDS = {"music_offtopic": "talking", "intro": "intro", "outro": "outro"}       # the rest: "sponsors"
+
+
+def fmt_cut(seconds):
+    minutes, seconds = divmod(round(seconds), 60)
+    return f"{minutes}:{seconds:02}"
+
+
+def cut_text(cut):
+    """What a download says about the parts that were cut out: cut is {category: seconds}."""
+    seconds = sum(cut.values())
+    if seconds < 0.5:
+        return "nothing to cut out"
+    words = list(dict.fromkeys(CUT_WORDS.get(c, "sponsors") for c in cut))
+    if len(words) == 1:
+        return f"{fmt_cut(seconds)} of {words[0]} cut out"
+    return f"{fmt_cut(seconds)} cut out: " + ", ".join(words[:-1]) + " and " + words[-1]
+
+
 class Job(threading.Thread):
     """One song. Puts in `results`:
         ("status", song id, text)          while it's busy
+        ("cut", song id, {category: seconds})   what SponsorBlock cut out, before "done"
         ("done", song id, path)            the finished file
-        ("failed", song id, text)          or why not (None: it was cancelled)"""
+        ("failed", song id, text)          or why not (None: it was cancelled)
+    cut: SponsorBlock's categories to cut out (none: nothing is cut)."""
 
     _moving = threading.Lock()
 
-    def __init__(self, song, folder, temp, results, log, fix_artist):
+    def __init__(self, song, folder, temp, results, log, fix_artist, cut=()):
         super().__init__(daemon=True, name="youtube-download")
         self.song = dict(song)      # a copy: what it was when the download started
+        self.cut = list(cut)
         self.folder, self.results, self.log = folder, results, log
         self.fix_artist = fix_artist            # spells an artist like the library does
         self.temp = os.path.join(temp, self.song["id"])
@@ -76,6 +109,11 @@ class Job(threading.Thread):
                 try:
                     path, info = self._fetch()
                     break
+                except NoSponsorBlock:
+                    self.log(f"{self.song['id']}: SponsorBlock didn't answer: not cut")
+                    self.cut = []
+                    path, info = self._fetch()
+                    break
                 except Refused:
                     if attempt == TRIES:
                         raise Problem("YouTube refused the download. Updating yt-dlp may help.") from None
@@ -83,6 +121,8 @@ class Job(threading.Thread):
                     for _ in range(attempt * 10):
                         self._check()
                         time.sleep(.1)
+            if self.cut:
+                self._tell("cut", info.get("cut", {}))
             self._tell("status", "Saving…")
             self._complete(info)
             self._check()
@@ -121,8 +161,11 @@ class Job(threading.Thread):
             "--print", "before_dl:INFO %(.{track,artists,album,release_year,upload_date,live_status})j",
             "--progress-template", "download:PART %(progress.downloaded_bytes)s "
                                    "%(progress.total_bytes,progress.total_bytes_estimate)s",
-            "-P", self.temp, "-o", "song.%(ext)s", "--",
-            f"https://www.youtube.com/watch?v={self.song['id']}"]
+            "-P", self.temp, "-o", "song.%(ext)s"]
+        if self.cut:
+            command += ["--sponsorblock-remove", ",".join(self.cut),
+                        "--print", "after_move:CUT %(sponsorblock_chapters)j"]
+        command += ["--", f"https://www.youtube.com/watch?v={self.song['id']}"]
         with self._lock:
             self._check()
             process = self._process = subprocess.Popen(
@@ -137,7 +180,9 @@ class Job(threading.Thread):
             word, _, rest = line.strip().partition(" ")
             text = None
             if word == "INFO":
-                info = json.loads(rest)
+                info = {**json.loads(rest), "cut": info.get("cut", {})}
+            elif word == "CUT":
+                info["cut"] = self._read_cut(rest)
             elif word == "PART":
                 numbers = re.findall(r"[\d.]+", rest)
                 if len(numbers) == 2 and float(numbers[1]):
@@ -154,8 +199,26 @@ class Job(threading.Thread):
             self.log(f"{self.song['id']}: yt-dlp: " + "".join(errors)[-1500:])
             if "HTTP Error 403" in "".join(errors):
                 raise Refused
+            if self.cut and "sponsorblock" in "".join(errors).lower():
+                raise NoSponsorBlock
             raise Problem(lookup.explain("".join(errors)))
         return path, info
+
+    def _read_cut(self, text):
+        """{category: seconds} from the parts yt-dlp cut out ("NA": none)."""
+        try:
+            parts = json.loads(text)
+        except ValueError:
+            return {}
+        cut = {}
+        for part in parts if isinstance(parts, list) else ():
+            try:
+                seconds = float(part["end_time"]) - float(part["start_time"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if part.get("category") in self.cut and seconds > 0:
+                cut[part["category"]] = cut.get(part["category"], 0) + seconds
+        return cut
 
     # ------------------------------------------------------------ details
     def _complete(self, info):
@@ -185,7 +248,8 @@ class Job(threading.Thread):
             try:
                 album = lookup.album_details(song["album_id"])
                 song["year"] = album["year"]
-                song["album_artist"] = album["artist"] or song.get("album_artist")
+                if not song.get("joins"):      # (it joins an album of the library: that one's artist stays)
+                    song["album_artist"] = album["artist"] or song.get("album_artist")
                 song["single"] = album["kind"] == "Single"
                 song["track"] = song.get("track") or album["tracks"].get(song_key(song["title"]))
             except Exception as exc:
@@ -235,9 +299,13 @@ class Job(threading.Thread):
     def _move(self, path):
         song = self.song
         album = "" if song.get("single") else song["album"]
-        target = layout.song_path(
-            self.folder, song["title"], song["artist"] if song.get("playlist") else self._main_artist(),
-            album, song.get("track"), song.get("playlist", ""), song.get("number"), song.get("count", 0))
+        if song.get("into"):            # it completes an album of the library: next to its songs
+            place = f"{song['track']:02} - " if song.get("track") else ""
+            target = os.path.join(song["into"], place + layout.safe(song["title"], longest=100) + ".mp3")
+        else:
+            target = layout.song_path(
+                self.folder, song["title"], song["artist"] if song.get("playlist") else self._main_artist(),
+                album, song.get("track"), song.get("playlist", ""), song.get("number"), song.get("count", 0))
         if os.path.exists(target):
             if video_of(target) == song["id"]:
                 return target                   # this very song is there already
@@ -290,7 +358,7 @@ class Downloader:
                     continue
                 song["status"], song["detail"] = "busy", "Starting…"
                 self.jobs[song["id"]] = Job(song, self.plugin.folder, self.temp, self.results,
-                                            self.plugin.api.log, self.plugin.fix_artist)
+                                            self.plugin.api.log, self.plugin.fix_artist, self.plugin.cut_for(song))
                 self.plugin.status_changed(song)
         if self.jobs and not self._polling:
             self._polling = True
@@ -319,6 +387,10 @@ class Downloader:
                     song["detail"] = value
                     self.plugin.status_changed(song)
                 continue
+            if what == "cut":
+                if song is not None:
+                    song["cut"] = value
+                continue
             job = self.jobs.pop(video)
             if song is not None and song["status"] != "busy":
                 song = None                 # removed, and added again in the meantime
@@ -330,6 +402,8 @@ class Downloader:
                 self.plugin.asked.failed(video, value)
             if song is not None:            # still on the list
                 song["status"], song["detail"] = what, value if what == "failed" else ""
+                if what == "done" and song.get("cut") is not None:
+                    song["detail"] = "Done · " + cut_text(song.pop("cut"))
                 self._counts[what] += 1
                 if value in lookup.FOR_ALL:
                     self.paused = value

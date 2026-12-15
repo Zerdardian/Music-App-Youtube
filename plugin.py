@@ -2,14 +2,16 @@
 
     lookup.py   what was typed (link, playlist or search) and asking yt-dlp about it
     titles.py   artist and title from a video's title, spelled like in the library
-    downloads.py  fetching songs, and saving them with their details and cover
+    downloads.py  fetching songs, and saving them with their details and cover (and cutting out talking)
     owned.py    which songs are there already
     editor.py   the window to change a song's details and cover
     updates.py  the installed yt-dlp, and updating it
     asked.py    songs that another plugin asks for with a link (requests in Twitch chat)
+    follow.py   followed playlists: their new songs download by themselves
+    listen.py   Listen first: 30 seconds of a song before downloading it
     layout.py   where each song is saved in the download folder
     block.py    the block with downloads in the player's window
-    window.py   the tool in the Tools panel: Find and Downloads
+    window.py   the tool in the Tools panel: Find, Downloads and Followed
 """
 
 import json
@@ -19,7 +21,9 @@ import re
 from . import lookup, titles, updates
 from .asked import Asked
 from .block import DownloadsBlock
-from .downloads import Downloader
+from .downloads import CUTS, Downloader
+from .follow import Followed
+from .listen import Listener
 from .owned import Owned
 from .settings import SettingsPage
 from .window import YouTubeWindow
@@ -43,7 +47,10 @@ class YouTube:
         self._finding = False
         self._saving = False
         api.on("library_changed", self._library_changed)
-        self.settings = {"folder": "", "make_playlist": True, **api.load_settings({})}
+        self.settings = {"folder": "", "make_playlist": True, "cut": False, "cut_parts": list(CUTS),
+                         **api.load_settings({})}
+        self.followed = Followed(self)
+        self.listener = Listener(self)
 
     # ------------------------------------------------------------ the list, kept for next time
     @property
@@ -161,6 +168,12 @@ class YouTube:
         self.settings.update(settings)
         self.api.save_settings(self.settings)
 
+    def cut_for(self, song):
+        """SponsorBlock's categories to cut out of this song: only from videos, if that's turned on."""
+        if not self.settings["cut"] or song.get("music"):
+            return []
+        return [c for name in self.settings["cut_parts"] if name in CUTS for c in CUTS[name]]
+
     # ------------------------------------------------------------ details
     def _library_changed(self):
         self._spelling = None
@@ -224,6 +237,22 @@ class YouTube:
     def make_tool(self, host):
         self.window = YouTubeWindow(self, host)
         return self.window
+
+    def find_song(self, paths):
+        """Right-click a song › Find on YouTube…: a search for its artist and title."""
+        song = self.api.song(paths[0])
+        if song is not None:
+            self.open()
+            if self.window is not None:
+                self.window.find_text(f"{song['artist']} {song['title']}".strip())
+
+    def find_album(self, paths):
+        """Right-click an album › Find the rest on YouTube…"""
+        songs = [s for s in map(self.api.song, paths) if s is not None]
+        if songs:
+            self.open()
+            if self.window is not None:
+                self.window.find_album(songs)
 
     def show_count(self):
         """How many songs are still to be downloaded: next to the tool's name and on the Tools button."""
@@ -332,6 +361,10 @@ def activate(api):
     _plugin.show_count()
     api.add_settings(["YouTube"], _plugin.make_settings)
     api.add_block("downloads", "YouTube downloads", lambda block: DownloadsBlock(_plugin, block), place="below", height=118)
+    api.add_song_menu_item("Find on YouTube…", _plugin.find_song, when=lambda paths: len(paths) == 1)
+    api.add_song_menu_item("Find the rest on YouTube…", _plugin.find_album,
+                           when=lambda paths: bool(paths and (_plugin.api.song(paths[0]) or {}).get("album")),
+                           albums="only")
 
 
 def deactivate(api):
@@ -339,5 +372,6 @@ def deactivate(api):
         if _plugin.window is not None:
             _plugin.window.close()
         _plugin.asked.close()
+        _plugin.listener.stop(tell=False)
         _plugin.downloader.cancel_all()
         _plugin.save_queue()        # what was busy starts again next time

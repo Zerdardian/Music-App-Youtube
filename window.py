@@ -1,7 +1,10 @@
-"""The YouTube tool in the player's Tools panel: Find and Downloads. (Its settings are in the player's Settings.)"""
+"""The YouTube tool in the player's Tools panel: Find, Downloads and Followed. (Its settings are in the player's
+Settings.)"""
 
+import os
 import queue
 import subprocess
+import time
 import tkinter as tk
 import webbrowser
 from collections import Counter
@@ -11,15 +14,20 @@ from PIL import Image, ImageTk
 
 from . import lookup
 from .editor import Editor
+from .follow import EVERY
+from .listen import start_of
 from .settings import ask_folder
+from .titles import song_key
 
 COVER = 44
-PAGES = ("Find", "Downloads", "Settings")
+PAGES = ("Find", "Downloads", "Followed", "Settings")
+FIND, DOWNLOADS, FOLLOWED, SETTINGS = range(4)
 STATUS = {"waiting": "Waiting", "busy": "Downloading…", "done": "Done", "failed": "Failed"}
 # The two parts of a search: (row id, heading).
 MUSIC, VIDEOS = ("#music", "SONGS ON YOUTUBE MUSIC"), ("#videos", "VIDEOS ON YOUTUBE")
 NO_PLAYLIST = "No playlist"
-HAVE = {"same": "Already downloaded", "maybe": "You may have this"}
+HAVE = {"same": "Already downloaded", "maybe": "You may have this", "album": "You have this"}
+LISTEN = {"": "▶ Listen", "loading": "Getting it…", "playing": "■ Stop"}
 HINT = "Paste a link to a song, playlist or album, or type what you're looking for."
 
 
@@ -33,6 +41,23 @@ def fmt_length(seconds):
 
 def plural(n, word="song"):
     return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def checked_text(when):
+    """When a followed playlist was last looked at."""
+    if not when:
+        return "Not checked yet"
+    ago = time.time() - when
+    if ago < 90:
+        return "Checked just now"
+    if ago < 3600:
+        return f"Checked {round(ago / 60)} min ago"
+    if ago < 12 * 3600:
+        return f"Checked {round(ago / 3600)} h ago"
+    stamp = time.localtime(when)
+    if time.strftime("%Y%m%d", stamp) == time.strftime("%Y%m%d"):
+        return time.strftime("Checked today %H:%M", stamp)
+    return f"Checked {stamp.tm_mday} " + time.strftime("%b %H:%M", stamp)
 
 
 class YouTubeWindow:
@@ -56,6 +81,9 @@ class YouTubeWindow:
         self._clicked = (None, False)   # the row of the last click, and if it was ticked
         self._kind = self._value = None
         self._whole = None              # the playlist the shown song is part of
+        self._album = None              # an album of the library whose other songs are looked for: see find_album
+        self._album_turn = 0
+        self._note = ""                 # said before the status when the lookup is ready
 
         win = self.win = host.frame
         self.blank = ImageTk.PhotoImage(Image.new("RGB", (COVER, COVER), colors["TRACK_BG"]), master=win)
@@ -65,18 +93,20 @@ class YouTubeWindow:
         switch = ttk.Frame(win)
         switch.pack(fill="x")
         self.page_buttons = [ttk.Button(switch, text=name, style="Sort.Main.TButton", takefocus=0, cursor="hand2",
-                                        command=lambda i=i: self.show_page(i)) for i, name in enumerate(PAGES[:2])]
+                                        command=lambda i=i: self.show_page(i)) for i, name in enumerate(PAGES[:SETTINGS])]
         for button in self.page_buttons:
             button.pack(side="left", padx=(0, 4))
         ttk.Button(switch, text="⚙  Settings  ›", style="Sort.Main.TButton", takefocus=0, cursor="hand2",
-                   command=lambda: self.show_page(2)).pack(side="right")
+                   command=lambda: self.show_page(SETTINGS)).pack(side="right")
         holder = ttk.Frame(win, padding=(0, 12, 0, 0))
         holder.pack(fill="both", expand=True)
-        self.pages = [ttk.Frame(holder) for _ in PAGES[:2]]
-        self._build_find(self.pages[0], colors)
-        self._build_downloads(self.pages[1])
-        self.page = 0
+        self.pages = [ttk.Frame(holder) for _ in PAGES[:SETTINGS]]
+        self._build_find(self.pages[FIND], colors)
+        self._build_downloads(self.pages[DOWNLOADS])
+        self._build_followed(self.pages[FOLLOWED])
+        self.page = FIND
         self.refresh_downloads()
+        self.refresh_followed()
         self._paste_link()
         self._focus_entry()
         self.plugin.owned.refresh(self.mark_owned)
@@ -84,7 +114,7 @@ class YouTubeWindow:
 
     # ------------------------------------------------------------ pages
     def show_page(self, index):
-        if index == 2:                  # (that's in the player's Settings)
+        if index == SETTINGS:           # (that's in the player's Settings)
             self.api.open_settings()
             return
         for page in self.pages:
@@ -93,6 +123,8 @@ class YouTubeWindow:
         self.pages[index].pack(fill="both", expand=True)
         for i, button in enumerate(self.page_buttons):
             button.configure(style="SortOn.Main.TButton" if i == index else "Sort.Main.TButton")
+        if index == FOLLOWED:
+            self.refresh_followed()
 
     @staticmethod
     def _table(parent, columns, selectmode):
@@ -133,6 +165,7 @@ class YouTubeWindow:
                               relief="flat", font=("Segoe UI", 11))
         self.entry.pack(fill="both", expand=True, padx=10, pady=6)
         self.entry.bind("<Return>", lambda e: self.find())
+        self.entry.bind("<Escape>", self._escape)
 
         line = ttk.Frame(page, padding=(0, 8, 0, 8))
         line.pack(fill="x")
@@ -161,23 +194,50 @@ class YouTubeWindow:
         self.add_to_box.bind("<<ComboboxSelected>>", lambda e: self.add_to_box.selection_clear())
         self.add_to_box.pack(side="left")
         self.add_to.pack(side="left", padx=(18, 0))
-        self.playlist_check = ttk.Checkbutton(      # only shown for a playlist
-            bottom, text="Also make it a playlist in the player", variable=self.playlist_var, takefocus=0,
+        # Above that, only for a playlist or an album of the library:
+        self.options = ttk.Frame(page, padding=(0, 10, 0, 0))
+        self.playlist_check = ttk.Checkbutton(
+            self.options, text="Also make it a playlist in the player", variable=self.playlist_var, takefocus=0,
             command=self._playlist_box_changed)
+        self.follow_var = tk.BooleanVar(self.win, False)
+        self.follow_check = ttk.Checkbutton(
+            self.options, text="Follow this playlist: songs added to it later download by themselves",
+            variable=self.follow_var, takefocus=0, command=self._update_ticks)
+        self.into_var = tk.BooleanVar(self.win, True)
+        self.into_check = ttk.Checkbutton(self.options, text="Into the same album folder", variable=self.into_var,
+                                          takefocus=0)
+        self._build_listen_bar(page, colors)
 
         # (narrow, for the Tools panel: the columns that can, grow along when it's made wider)
         self.tree = self._table(page, [("song", "", 84, False), ("title", "TITLE", 180, True),
                                        ("artist", "ARTIST", 100, True), ("album", "ALBUM", 100, True), ("length", "LENGTH", 58, False),
-                                       ("have", "IN YOUR LIBRARY", 125, False)],
+                                       ("have", "IN YOUR LIBRARY", 125, False), ("listen", "", 84, False)],
                                 "browse")
         self.tree.tag_configure("heading", font=("Segoe UI", 8, "bold"))
         self.tree.bind("<Button-1>", self._on_click)
+        self.tree.bind("<Escape>", self._escape)
         self.tree.bind("<Double-Button-1>", self._on_double_click)
         self.tree.bind("<Button-3>", self._on_right_click)
         self.tree.bind("<space>", self._on_space)
         self.tree.bind("<Return>", lambda e: self.add_ticked())
         self.tree.bind("<Control-f>", lambda e: self._focus_entry())
         self._update_ticks()
+
+    def _build_listen_bar(self, page, colors):
+        """Listening: the song, a bar with how far it is, and Stop. Only there while something plays."""
+        bar = self.listen_bar = tk.Frame(page, bg=colors["TRACK_BG"])
+        inside = tk.Frame(bar, bg=colors["TRACK_BG"])
+        inside.pack(fill="x", padx=12, pady=8)
+        tk.Label(inside, text="▶", bg=colors["TRACK_BG"], fg=colors["ACCENT"], font=("Segoe UI", 10)).pack(side="left")
+        ttk.Button(inside, text="■  Stop", takefocus=0, command=self.stop_listening).pack(side="right", padx=(12, 0))
+        self.listen_time = tk.Label(inside, text="", bg=colors["TRACK_BG"], fg=colors["MUTED"], font=("Segoe UI", 9))
+        self.listen_time.pack(side="right", padx=(10, 0))
+        self.listen_line = tk.Canvas(inside, width=90, height=4, bg=colors["PANEL"], highlightthickness=0)
+        self.listen_line.pack(side="right", padx=(12, 0))
+        self.listen_done = self.listen_line.create_rectangle(0, 0, 0, 4, width=0, fill=colors["ACCENT"])
+        self.listen_text = tk.Label(inside, text="", bg=colors["TRACK_BG"], fg=colors["FG"], anchor="w",
+                                    font=("Segoe UI", 9))
+        self.listen_text.pack(side="left", fill="x", expand=True, padx=(8, 0))
 
     def _fill_add_to(self):
         self.add_to_box.configure(values=[NO_PLAYLIST, *self.api.playlists()])
@@ -206,9 +266,83 @@ class YouTubeWindow:
         self.down_tree.bind("<Button-3>", self._on_right_click)
         self.down_tree.bind("<Delete>", lambda e: self.remove_selected())
 
+    def _build_followed(self, page):
+        self.followed_label = ttk.Label(page, style="Muted.TLabel", padding=(0, 0, 0, 8), justify="left")
+        self.followed_label.pack(anchor="w", fill="x")
+        self.followed_label.bind("<Configure>", lambda e: self.followed_label.configure(wraplength=max(200, e.width)))
+        bottom = ttk.Frame(page, padding=(0, 12, 0, 0))
+        bottom.pack(side="bottom", fill="x")
+        self.stop_follow_button = ttk.Button(bottom, text="Stop following", takefocus=0, command=self.stop_following)
+        self.stop_follow_button.pack(side="left")
+        self.check_button = ttk.Button(bottom, text="Check now", style="Accent.TButton", takefocus=0,
+                                       command=self.check_now)
+        self.check_button.pack(side="right")
+        self.follow_tree = self._table(page, [("list", "", 64, False), ("name", "PLAYLIST", 190, True),
+                                              ("about", "", 170, True), ("looked", "LOOKED", 150, True),
+                                              ("new", "NEW", 70, False)], "extended")
+        self.follow_tree.bind("<Double-Button-1>", self._show_followed)
+        self.follow_tree.bind("<Delete>", lambda e: self.stop_following())
+        self.follow_tree.bind("<<TreeviewSelect>>", lambda e: self._followed_buttons())
+
+    # ------------------------------------------------------------ followed playlists
+    def refresh_followed(self):
+        if self.win is None:
+            return
+        followed, tree = self.plugin.followed, self.follow_tree
+        lists = followed.lists
+        wanted = {entry["id"] for entry in lists}
+        tree.delete(*[row for row in tree.get_children() if row not in wanted])
+        busy = {followed.checking, *followed._waiting}
+        for i, entry in enumerate(lists):
+            into = entry.get("app_playlist")
+            about = f"{plural(entry.get('count', 0))} · " + (f"into “{into}”" if into else "no playlist")
+            looked = "Checking…" if entry["id"] in busy else (
+                f"Didn't work: {entry['error']}" if entry.get("error") else checked_text(entry.get("checked")))
+            values = (entry["name"], about, looked, f"{entry['new']} new" if entry.get("new") else "")
+            image = self.images.get(entry.get("cover"), self.blank)
+            if tree.exists(entry["id"]):
+                tree.item(entry["id"], values=values, image=image)
+            else:
+                tree.insert("", i, iid=entry["id"], values=values, image=image)
+        self.followed_label.configure(text=(
+            f"Followed YouTube playlists are checked every {EVERY // 3600} hours while the player runs. "
+            "New songs download by themselves." if lists else
+            "You don't follow a playlist yet. Look one up in Find and tick “Follow this playlist”: songs that "
+            "are added to it on YouTube later download by themselves."))
+        self.page_buttons[FOLLOWED].configure(text="Followed" + (f"  ({len(lists)})" if lists else ""))
+        self._followed_buttons()
+        if self.page == FOLLOWED and self.host.shown:
+            followed.seen()             # (the marks stay on screen until the page is shown again)
+
+    def _followed_buttons(self):
+        lists = self.plugin.followed.lists
+        self.stop_follow_button.state(["!disabled" if self.follow_tree.selection() else "disabled"])
+        self.check_button.state(["!disabled" if lists else "disabled"])
+        self.check_button.configure(text="Check now" if len(self.follow_tree.selection()) != 1 else "Check this one")
+
+    def stop_following(self):
+        chosen = set(self.follow_tree.selection())
+        if chosen:
+            self.plugin.followed.stop(chosen)
+            if self._playlist and self.songs and next(iter(self.songs.values())).get("list_id") in chosen:
+                self.follow_var.set(False)
+
+    def check_now(self):
+        if not self.plugin.folder and not ask_folder(self.plugin, self.win):
+            return
+        self.plugin.followed.check(list(self.follow_tree.selection()) or None)
+
+    def _show_followed(self, event):
+        entry = self.plugin.followed.get(self.follow_tree.identify_row(event.y))
+        if entry is not None:
+            self.entry.delete(0, "end")
+            self.entry.insert(0, entry["url"])
+            self.show_page(FIND)
+            self.find()
+
     # ------------------------------------------------------------ find
     def _focus_entry(self):
-        self.show_page(0)
+        self.show_page(FIND)
         self.entry.focus_set()
         self.entry.selection_range(0, "end")
         return "break"
@@ -242,7 +376,47 @@ class YouTubeWindow:
     def _find_whole(self):
         self._start("playlist", self._whole, None)
 
-    def _start(self, kind, value, whole):
+    def find_text(self, text):
+        """Right-click a song › Find on YouTube…"""
+        self.show_page(FIND)
+        self.entry.delete(0, "end")
+        self.entry.insert(0, text)
+        self.find()
+
+    def find_album(self, songs):
+        """Right-click an album › Find the rest on YouTube…: the album on YouTube Music, with the songs you
+        don't have yet ticked. songs: those of the library (dicts from api.song)."""
+        self.show_page(FIND)
+        name = songs[0]["album"]
+        artist = Counter(s["album_artist"] or s["artist"] for s in songs).most_common(1)[0][0]
+        folders = {os.path.dirname(s["path"]) for s in songs}
+        album = {"name": name, "artist": artist, "folder": folders.pop() if len(folders) == 1 else "",
+                 "titles": {song_key(s["title"]): s["path"] for s in songs}}
+        self.entry.delete(0, "end")
+        self.entry.insert(0, name)
+        if self.plugin.updating:
+            self.status.configure(text="yt-dlp is being updated. Try again in a moment.")
+            return
+        self._start(None, "", None)     # (empties the list)
+        self._album_turn += 1
+        turn = self._album_turn
+        self.status.configure(text=f"Looking for “{name}” on YouTube Music…")
+
+        def found(url, error):
+            if self.win is None or turn != self._album_turn:
+                return
+            if url:
+                self._start("playlist", url, None, album=album)
+            else:
+                self._start("search", f"{artist} {name}".strip(), None, album=album)
+                self._note = ("YouTube Music didn't answer. " if error else
+                              "This album isn't on YouTube Music. ") + "Songs and videos for it: "
+        self.api.run_in_background(lambda: lookup.find_album(name, artist), found)
+
+    def _start(self, kind, value, whole, album=None):
+        self._album_turn += 1           # (an album that's still being looked for isn't wanted anymore)
+        self.stop_listening()
+        self._album, self._note = album, ""
         for running in self.lookups:
             running.cancel()
         self._left_out, self._errors = 0, []
@@ -254,10 +428,13 @@ class YouTubeWindow:
         self._kind, self._value, self._whole = kind, value, whole
         self._playlist = ""
         self.whole_button.pack_forget()
-        self.playlist_check.pack_forget()
+        self._show_options()
         self.hint.pack(side="left", padx=(18, 0))
         self.add_to.pack(side="left", padx=(18, 0))
         self._update_ticks()
+        if kind is None:
+            self.lookups = []
+            return
         self.status.configure(text="Searching…" if kind == "search" else "Looking up the link…")
         self.lookups = [lookup.Lookup(kind, value, self.results)]
         if kind == "search":
@@ -327,14 +504,19 @@ class YouTubeWindow:
             name = next(iter(self.songs.values()))["list"]
             text = (f"“{name[:50]}”: " if name else "") + plural(count) + "."
         have = len(self.have)
-        if have and count == 1:
+        if have and count == 1 and self._album is None:
             text = ("You already downloaded this song." if "same" in self.have[next(iter(self.songs))]
                     else "Found it, but you may already have this song.")
         elif have and self._kind != "search":
             text += f" You already have {have if have < count else 'all'} of them."
         if self._left_out:
             text += f" {plural(self._left_out, 'private or deleted video')} left out."
-        self.status.configure(text=text)
+        if self._album is not None and count and self._kind == "playlist":
+            have = sum(row in self.have for row in self.songs)
+            text = f"Album on YouTube Music · {plural(count)} · " + (
+                "you have all of them." if have >= count else
+                f"you have {have}: the other {count - have} are ticked." if have else "none of them in your library.")
+        self.status.configure(text=self._note + text)
         if self._whole:
             self.whole_button.configure(text=f"Show the first {lookup.MIX_SONGS} of the mix"
                                         if lookup.is_mix(self._whole) else "Show the whole playlist")
@@ -348,23 +530,47 @@ class YouTubeWindow:
             artist = Counter(s["artist"] for s in songs).most_common(1)[0][0]
             for song in songs:
                 song["album_artist"] = artist
+            if self._album is not None:
+                self.add_to.pack_forget()       # (they go with the album)
+                self._show_options()
         elif name and not list_id.startswith("UC") and not lookup.is_mix(self._value):
             self._playlist = name
             for song in songs:
                 song.update(playlist=name, number=song["index"], count=max(song["list_count"], len(songs)))
             self.hint.pack_forget()           # no room for all of them
             self.add_to.pack_forget()
-            self.playlist_check.pack(side="left", padx=(18, 0))
+            self.follow_var.set(self.plugin.followed.get(list_id) is not None)
+            self._show_options()
+            self._update_ticks()
+
+    def _show_options(self):
+        """The ticks above the bottom line: for a playlist, or for an album of the library."""
+        for check in (self.playlist_check, self.follow_check, self.into_check):
+            check.pack_forget()
+        self.options.pack_forget()
+        if self._playlist:
+            self.playlist_check.pack(anchor="w")
+            self.follow_check.pack(anchor="w", pady=(4, 0))
+        elif self._album is not None and self._album["folder"] and self._kind == "playlist":
+            self.into_check.pack(anchor="w")
+        else:
+            return
+        self.options.pack(side="bottom", fill="x", before=self.tree.master)
 
     # ------------------------------------------------------------ ticks
     def _on_click(self, event):
         row = self.tree.identify_row(event.y)
+        if row in self.songs and self.tree.identify_column(event.x) == "#6":
+            self.listen(row)
+            return "break"
         if row in self.songs and self.tree.identify_region(event.x, event.y) in ("tree", "cell"):
             self._clicked = row, row in self.ticked
             self._toggle(row)
 
     def _on_double_click(self, event):
         row = self.tree.identify_row(event.y)
+        if row in self.songs and self.tree.identify_column(event.x) == "#6":
+            return "break"
         if row in self.songs:
             if self._clicked[0] == row:
                 self._tick([row], self._clicked[1])         # undo the first click
@@ -385,6 +591,11 @@ class YouTubeWindow:
 
     # ------------------------------------------------------------ songs you have
     def _look_up_owned(self, song):
+        if self._album is not None:     # a song of the album that's being completed
+            path = self._album["titles"].get(song_key(song["title"]))
+            if path is not None:
+                self.have[song["id"]] = ("album", path)
+                return
         found = self.plugin.owned.find(song)
         if found is None:
             self.have.pop(song["id"], None)
@@ -437,7 +648,7 @@ class YouTubeWindow:
 
     def _shown_song(self, row):
         """The song of a row on the page that's open, or None."""
-        if self.page == 1:
+        if self.page == DOWNLOADS:
             return next((s for s in self.plugin.downloads if s["id"] == row), None)
         return self.songs.get(row)
 
@@ -462,8 +673,10 @@ class YouTubeWindow:
         self.plugin.queue_changed()
 
     def _values(self, song):
+        listener = self.plugin.listener
+        listening = listener.state if listener.song is not None and listener.song["id"] == song["id"] else ""
         return (song["title"], song["artist"], song["album"], fmt_length(song["length"]),
-                HAVE[self.have[song["id"]][0]] if song["id"] in self.have else "")
+                HAVE[self.have[song["id"]][0]] if song["id"] in self.have else "", LISTEN[listening])
 
     def _image(self, song):
         return self.images.get(song["cover"], self.blank)
@@ -484,7 +697,9 @@ class YouTubeWindow:
 
     def _update_ticks(self):
         n, missing = len(self.ticked), sum(row not in self.have for row in self.songs)
-        text = f"Download {plural(n)}" if n else "Make the playlist" if self._from_library() else "Download"
+        text = f"Download {plural(n)}" if n else "Make the playlist" if self._from_library() else \
+            "Follow this playlist" if self._follow_changes() and self.follow_var.get() else \
+            "Stop following" if self._follow_changes() else "Download"
         self.add_button.configure(text=text)
         self.add_button.state(["disabled" if text == "Download" else "!disabled"])
         self.all_check.state(["!disabled" if missing or n else "disabled"])
@@ -497,24 +712,50 @@ class YouTubeWindow:
         return [(self.songs[row]["number"], path) for row, (_kind, path) in self.have.items()
                 if row not in self.ticked]
 
+    def _follow_changes(self):
+        """Is "Follow this playlist" ticked for the shown playlist while it isn't followed, or the other way?"""
+        if not self._playlist or not self.songs:
+            return False
+        followed = self.plugin.followed.get(next(iter(self.songs.values()))["list_id"]) is not None
+        return self.follow_var.get() != followed
+
     def add_ticked(self):
         chosen = [song for row, song in self.songs.items() if row in self.ticked]
         ready = self._from_library()
-        if not chosen and not ready:
+        following = self._follow_changes()
+        if not chosen and not ready and not following:
             return
-        if chosen and not self.plugin.folder and not ask_folder(self.plugin, self.win):      # the first time
+        if (chosen or following and self.follow_var.get()) and not self.plugin.folder \
+                and not ask_folder(self.plugin, self.win):      # the first time
             self.status.configure(text="Choose a download folder first.")
             return
         text = ""
+        if following:
+            first = next(iter(self.songs.values()))
+            if self.follow_var.get():
+                self.plugin.followed.follow(self._value, first["list_id"], self._playlist, list(self.songs.values()),
+                                            self._playlist if self.playlist_var.get() else "")
+                text = "Followed: new songs download by themselves. "
+            else:
+                self.plugin.followed.stop({first["list_id"]})
+                text = "Not followed anymore. "
+        if self._album is not None:
+            album = self._album
+            for song in chosen:     # they join the album of the library
+                song.update(album=album["name"], album_artist=album["artist"], joins=True, single=False)
+                if album["folder"] and self.into_var.get() and self._kind == "playlist":
+                    song["into"] = album["folder"]
         if ready:
             self.plugin.place(self._playlist, ready)
             text = f"{plural(len(ready))} you already have {'is' if len(ready) == 1 else 'are'} in the playlist. "
         for song in chosen:
             if self._playlist:
                 song["app_playlist"] = self._playlist if self.playlist_var.get() else ""
+            elif self._album is not None and self._kind == "playlist":
+                song["app_playlist"] = ""
             else:
                 song["app_playlist"] = self._chosen_playlist()
-        new = self.plugin.add_downloads(chosen)
+        new = self.plugin.add_downloads(chosen) if chosen else 0
         self._tick(self.songs, False)
         known = len(chosen) - new
         if new:
@@ -522,6 +763,56 @@ class YouTubeWindow:
         if known:
             text += f"{plural(known)} {'was' if known == 1 else 'were'} already on the list."
         self.status.configure(text=text.strip())
+        self._update_ticks()
+
+    # ------------------------------------------------------------ listen first
+    def listen(self, row):
+        """▶ Listen, or ■ Stop if that one is on."""
+        listener = self.plugin.listener
+        if listener.song is not None and listener.song["id"] == row:
+            self.stop_listening()
+        elif row in self.songs:
+            listener.start(self.songs[row])
+
+    def stop_listening(self):
+        self.plugin.listener.stop()
+
+    def _escape(self, event):
+        if self.plugin.listener.state:
+            self.stop_listening()
+            return "break"
+        return None
+
+    def listen_changed(self):
+        """The listener started, stopped or is playing now."""
+        if self.win is None:
+            return
+        for row, song in self.songs.items():
+            if self.tree.exists(row):
+                self.tree.item(row, values=self._values(song))
+        listener = self.plugin.listener
+        if listener.state:
+            song = listener.song
+            begin = start_of(song.get("length"))
+            what = "Getting a piece of" if listener.state == "loading" else "Listening:"
+            self.listen_text.configure(text=f"{what} {song['title']}" + (f" — {song['artist']}" if song["artist"] else "")
+                                       + (f", from {fmt_length(begin)}" if begin else ""))
+            if not self.listen_bar.winfo_manager():
+                self.listen_bar.pack(fill="x", pady=(0, 8), before=self.tree.master)
+            self._listen_progress()
+        else:
+            self.listen_bar.pack_forget()
+            if listener.error:
+                self.status.configure(text=f"Can't listen to it: {listener.error}")
+                listener.error = ""
+
+    def _listen_progress(self):
+        listener = self.plugin.listener
+        at, length = listener.position(), listener.length
+        width = int(self.listen_line.cget("width"))
+        self.listen_line.coords(self.listen_done, 0, 0, width * at / max(1, length), 4)
+        self.listen_time.configure(text=f"{fmt_length(at) if at >= 1 else '0:00'} / {fmt_length(length)}"
+                                   if listener.state == "playing" else "")
 
     # ------------------------------------------------------------ downloads
     def refresh_downloads(self):
@@ -598,16 +889,19 @@ class YouTubeWindow:
                 self._found_all(source, value)
         if added:
             self._update_ticks()
+        if self.plugin.listener.state == "playing":
+            self._listen_progress()
         self._load_covers()
         self.api.after(100, self._poll)
 
     def _load_covers(self):
-        tree = self.down_tree if self.page == 1 else self.tree
-        songs = {s["id"]: s for s in self.plugin.downloads} if self.page == 1 else self.songs
+        tree = (self.tree, self.down_tree, self.follow_tree)[self.page]
+        songs = ({s["id"]: s for s in self.plugin.downloads} if self.page == DOWNLOADS else
+                 {e["id"]: e for e in self.plugin.followed.lists} if self.page == FOLLOWED else self.songs)
         rows = tree.get_children()
         first, last = tree.yview()
         for row in reversed(rows[int(first * len(rows)):int(last * len(rows)) + 1]):
-            url = songs[row]["cover"] if row in songs else ""
+            url = songs[row].get("cover", "") if row in songs else ""
             if url and url not in self.images:
                 self.covers.want(url)
         while True:
@@ -616,16 +910,23 @@ class YouTubeWindow:
             except queue.Empty:
                 return
             self.images[url] = photo = ImageTk.PhotoImage(image, master=self.win)
-            for tree, songs in ((self.tree, self.songs.values()), (self.down_tree, self.plugin.downloads)):
+            for tree, songs in ((self.tree, self.songs.values()), (self.down_tree, self.plugin.downloads),
+                                (self.follow_tree, self.plugin.followed.lists)):
                 for song in songs:
-                    if song["cover"] == url and tree.exists(song["id"]):
+                    if song.get("cover") == url and tree.exists(song["id"]):
                         tree.item(song["id"], image=photo)
 
     # ------------------------------------------------------------ in the Tools panel
     def shown(self):
         """The panel shows this tool (again): a link that was copied meanwhile is filled in."""
-        if self._paste_link() or self.page == 0:
+        if self._paste_link() or self.page == FIND:
             self._focus_entry()
+        elif self.page == FOLLOWED:
+            self.refresh_followed()
+
+    def hidden(self):
+        """The panel was closed, or another tool is shown: what plays to listen to stops."""
+        self.stop_listening()
 
     def lift(self):
         self.host.show()
@@ -637,6 +938,7 @@ class YouTubeWindow:
     def close(self):
         if self.win is None:
             return
+        self.plugin.listener.stop(tell=False)
         win, self.win, self.plugin.window = self.win, None, None
         for running in self.lookups:
             running.cancel()

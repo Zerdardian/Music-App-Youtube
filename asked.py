@@ -9,7 +9,6 @@ the song is looked up on YouTube. A song that's in the library already isn't dow
 import html
 import json
 import os
-import queue
 import re
 import urllib.error
 import urllib.request
@@ -100,19 +99,10 @@ def _described(page):
 
 def _look(kind, value):
     """Everything yt-dlp finds."""
-    results, songs = queue.Queue(), []
-    looking = lookup.Lookup(kind, value, results)
-    while True:
-        try:
-            what, _lookup, found = results.get(timeout=60)
-        except queue.Empty:
-            looking.cancel()
-            raise Problem("YouTube takes too long to answer.") from None
-        if what == "done":
-            if not songs:
-                raise Problem(found or "This video isn't available (anymore).")
-            return songs
-        songs.append(found)
+    try:
+        return lookup.look_all(kind, value)
+    except lookup.Failed as exc:
+        raise Problem(str(exc)) from None
 
 
 class Request:

@@ -1,9 +1,9 @@
 {
   "id": "youtube",
   "name": "YouTube",
-  "version": "1.2.0",
-  "description": "Finds songs on YouTube and downloads them into your library.",
+  "version": "1.3.0",
+  "description": "Finds songs on YouTube and downloads them into your library. Follows playlists, cuts out talking, finds the rest of an album, and lets you listen first.",
   "author": "Music Player",
-  "min_app_version": "1.18.3",
+  "min_app_version": "1.19.14",
   "requires": ["yt_dlp"]
 }

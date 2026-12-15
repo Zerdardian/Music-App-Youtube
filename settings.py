@@ -1,9 +1,12 @@
-"""The YouTube plugin's page in Settings: the download folder, how songs are saved, and yt-dlp."""
+"""The YouTube plugin's page in Settings: the download folder, how songs are saved, cutting out parts that
+aren't the song, and yt-dlp."""
 
 import os
+import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from . import layout, updates
+from .downloads import CUTS
 
 
 def ask_folder(plugin, parent):
@@ -58,6 +61,7 @@ class SettingsPage:
             ttk.Label(table, text=what).grid(row=row, column=0, sticky="w", pady=2)
             ttk.Label(table, text=layout.song_path("", **details), style="Muted.TLabel").grid(
                 row=row, column=1, sticky="w", padx=(18, 0))
+        self._build_cut(page)
         ttk.Label(page, text="YT-DLP", style="Section.TLabel").pack(anchor="w", pady=(22, 6))
         ttk.Label(page, style="Muted.TLabel", wraplength=560, justify="left", text=(
             "The program that gets songs from YouTube. YouTube changes often: if searching or "
@@ -70,6 +74,40 @@ class SettingsPage:
         self.update_label.pack(side="left", padx=(12, 0))
         self._update_checked = False
         self.refresh_settings()
+
+    # ------------------------------------------------------------ cutting out parts
+    def _build_cut(self, page):
+        settings = self.plugin.settings
+        ttk.Label(page, text="CUT OUT PARTS THAT AREN'T THE SONG", style="Section.TLabel").pack(anchor="w", pady=(22, 6))
+        self.cut_var = tk.BooleanVar(self.win, settings["cut"])
+        ttk.Checkbutton(page, text="Cut them out of music videos", variable=self.cut_var, takefocus=0,
+                        command=self._cut_changed).pack(anchor="w")
+        ttk.Label(page, style="Muted.TLabel", wraplength=560, justify="left", text=(
+            "With SponsorBlock: parts that other people marked. Only for YouTube videos, not for YouTube Music "
+            "songs, which have none.")).pack(anchor="w", padx=(24, 0))
+        parts = ttk.Frame(page, padding=(24, 6, 0, 0))
+        parts.pack(anchor="w")
+        self.part_vars, self.part_checks = {}, []
+        for name, text in (("talking", "Talking and other parts that aren't music"),
+                           ("intro", "Intro, before the song starts"), ("outro", "Outro, after the song ends"),
+                           ("sponsors", "Sponsors and asking to subscribe")):
+            self.part_vars[name] = var = tk.BooleanVar(self.win, name in settings["cut_parts"])
+            check = ttk.Checkbutton(parts, text=text, variable=var, takefocus=0, command=self._cut_changed)
+            check.pack(anchor="w", pady=1)
+            self.part_checks.append(check)
+        ttk.Label(page, style="Muted.TLabel", wraplength=560, justify="left", text=(
+            "Needs ffmpeg, like the downloads themselves. Only the video's id is sent to SponsorBlock.")).pack(
+            anchor="w", pady=(6, 0))
+        self._show_parts()
+
+    def _cut_changed(self):
+        self.plugin.change(cut=self.cut_var.get(),
+                           cut_parts=[name for name in CUTS if self.part_vars[name].get()])
+        self._show_parts()
+
+    def _show_parts(self):
+        for check in self.part_checks:
+            check.state(["!disabled" if self.cut_var.get() else "disabled"])
 
     # ------------------------------------------------------------ yt-dlp
     def check_ytdlp(self):
