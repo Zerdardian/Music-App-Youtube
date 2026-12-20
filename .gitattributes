@@ -1,0 +1,5 @@
+# The same line endings in every text file
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.streamDeckPlugin binary
