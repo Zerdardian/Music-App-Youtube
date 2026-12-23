@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from . import lookup, titles
 
-LINK = re.compile(r"(?:https?://)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be|spotify\.com|spotify\.link)/\S+"
+LINK = re.compile(r"(?:https?://)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be|spotify\.com|spotify\.link|soundcloud\.com)/\S+"
                   r"|spotify:track:\w+", re.IGNORECASE)
 SPOTIFY_TRACK = re.compile(r"(?:^|/)track[/:]([A-Za-z0-9]{22})\b")
 NEAR = 30               # seconds: more difference in length, and it's another version
@@ -133,7 +133,7 @@ class Asked:
 
     def ask(self, text, tell, only_music=True, longest=0):
         """text: something with a link in it. only_music: only what YouTube Music has as a song. longest: in
-        seconds (0: no limit). Returns a Request, or None if there's no link to YouTube or Spotify."""
+        seconds (0: no limit). Returns a Request, or None if there's no link to YouTube, Spotify or SoundCloud."""
         link = LINK.search(text)
         if link is None:
             return None
@@ -159,7 +159,8 @@ class Asked:
         self.api.run_in_background(quietly, lambda result, error: done(*result) if error is None else done(None, error))
 
     def _look_up(self, request, link, only_music, longest):
-        spotify = "spotify" in (urlsplit(link if "://" in link else "https://" + link).hostname or "spotify")
+        host = urlsplit(link if "://" in link else "https://" + link).hostname or "spotify"
+        spotify, cloud = "spotify" in host, "soundcloud" in host
 
         def details():
             if spotify:
@@ -178,6 +179,9 @@ class Asked:
         def on_music(wanted):
             if not spotify:
                 wanted = self.plugin.tidy(wanted)
+            if cloud:               # (SoundCloud is a site for songs: it's the song itself, not YouTube Music's)
+                self._when_known(lambda: request.open and self._get(request, wanted, longest))
+                return
             self._later(request, lambda: (wanted, self._find(wanted, spotify, only_music)), found)
 
         def found(result):

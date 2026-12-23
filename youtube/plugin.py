@@ -316,7 +316,16 @@ class YouTube:
             self.window.update_status(song)
 
     def downloaded(self, song, path):
-        """A song is finished: into the library, and its playlist."""
+        """A song is finished: into the library, and its playlist. (A mix that was split at its chapters: a list of paths,
+        which go together as an album.)"""
+        if isinstance(path, list):
+            self.api.add_songs(path)
+            if path:
+                self.owned.add(song, path[0])
+                self.asked.downloaded(song["id"], path[0])
+            if self.window is not None:
+                self.window.mark_owned()
+            return
         self.api.add_songs([path])
         self.owned.add(song, path)
         self.asked.downloaded(song["id"], path)

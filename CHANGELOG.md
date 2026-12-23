@@ -2,6 +2,13 @@
 
 What's new in the YouTube plugin for Music Player, newest first.
 
+**1.4.0** (2026-12-23)
+- SoundCloud too: Find has a choice where to look (Everywhere, YouTube Music, YouTube or SoundCloud), and a link to SoundCloud
+  works as one to YouTube. Only songs that SoundCloud lets everybody play.
+- A long mix with chapters: select it in Find, and choose “A song for each chapter” or “One song”. The chapters go into one
+  album folder named after the mix, with the same cover; double-click a chapter to change its name first.
+- Song requests (!sr) take a link to a song on SoundCloud too (Twitch 1.10.3).
+
 **1.3.2** (2026-12-20)
 - The player finds new versions of this plugin by itself now: Settings › Plugins › Downloaded. Tick “Update by itself” there if you
   don't want to press a button for them.

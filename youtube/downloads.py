@@ -7,6 +7,9 @@ completes. So there's never half a song in the library.
 
 Parts of a music video that aren't the song (talking, an intro, sponsors) can be cut
 out with SponsorBlock: parts that other people marked. yt-dlp does that too.
+
+A long mix with chapters can be one song, or a song for each chapter ("split", 1.4.0): those go into one album
+folder named after the mix, with the chapter names as titles ("chapter_titles", if the user changed them).
 """
 
 import io
@@ -71,7 +74,7 @@ class Job(threading.Thread):
     """One song. Puts in `results`:
         ("status", song id, text)          while it's busy
         ("cut", song id, {category: seconds})   what SponsorBlock cut out, before "done"
-        ("done", song id, path)            the finished file
+        ("done", song id, path)            the finished file (a list of them, for a mix that's split)
         ("failed", song id, text)          or why not (None: it was cancelled)
     cut: SponsorBlock's categories to cut out (none: nothing is cut)."""
 
@@ -126,6 +129,9 @@ class Job(threading.Thread):
             self._tell("status", "Saving…")
             self._complete(info)
             self._check()
+            if self._split():
+                self._tell("done", self._save_parts())
+                return
             self._write_tags(path)
             self._check()
             with Job._moving:           # two songs may want the same name
@@ -162,10 +168,12 @@ class Job(threading.Thread):
             "--progress-template", "download:PART %(progress.downloaded_bytes)s "
                                    "%(progress.total_bytes,progress.total_bytes_estimate)s",
             "-P", self.temp, "-o", "song.%(ext)s"]
-        if self.cut:
+        if self.cut and not self.song.get("url"):         # (SponsorBlock only knows YouTube)
             command += ["--sponsorblock-remove", ",".join(self.cut),
                         "--print", "after_move:CUT %(sponsorblock_chapters)j"]
-        command += ["--", f"https://www.youtube.com/watch?v={self.song['id']}"]
+        if self._split():
+            command += ["--split-chapters", "-o", "chapter:part%(section_number)03d.%(ext)s"]
+        command += ["--", lookup.link_of(self.song)]
         with self._lock:
             self._check()
             process = self._process = subprocess.Popen(
@@ -220,10 +228,34 @@ class Job(threading.Thread):
                 cut[part["category"]] = cut.get(part["category"], 0) + seconds
         return cut
 
+    def _split(self):
+        return bool(self.song.get("split") and len(self.song.get("chapters") or ()) > 1)
+
+    def _save_parts(self):
+        """A song for each chapter, into one album folder named after the mix. Returns their paths."""
+        song, chapters = self.song, self.song["chapters"]
+        titles = song.get("chapter_titles") or [c["title"] for c in chapters]
+        parts = sorted(n for n in os.listdir(self.temp) if re.fullmatch(r"part\d+\.mp3", n))
+        if not parts:
+            raise Problem("The chapters couldn't be cut.")
+        artist, cover, paths = self._main_artist(), self._cover(), []
+        for number, name in enumerate(parts, 1):
+            self._check()
+            title = titles[number - 1] if number <= len(titles) else f"Part {number}"
+            path = os.path.join(self.temp, name)
+            self._write_tags(path, title=title, album=song["title"], track=number, cover=cover, album_artist=artist)
+            target = layout.song_path(self.folder, title, artist, song["title"], number, "", None, 0)
+            with Job._moving:
+                paths.append(self._place(path, target))
+        return paths
+
     # ------------------------------------------------------------ details
     def _complete(self, info):
         """What's still missing: the album's details, the year and the cover."""
         song = self.song
+        if song.get("url") or self._split():       # SoundCloud, or a mix: YouTube Music doesn't have those as songs
+            song["year"] = song.get("year") or str(info.get("release_year") or (info.get("upload_date") or "")[:4])
+            return
         # Playlists only tell the video's title. Now the real names are known, if the record
         # company put it online; they're better, unless the user changed them.
         if song.get("list") and info.get("track") and info.get("artists") and not song.get("edited"):
@@ -274,23 +306,25 @@ class Job(threading.Thread):
         image.save(data, "JPEG", quality=90)
         return data.getvalue()
 
-    def _write_tags(self, path):
+    def _write_tags(self, path, title=None, album=None, track=None, cover=None, album_artist=None):
+        """(The others are for one chapter of a mix.)"""
         from mutagen.id3 import APIC, ID3, TALB, TDRC, TIT2, TPE1, TPE2, TRCK, TXXX
-        song, link = self.song, f"https://www.youtube.com/watch?v={self.song['id']}"
+        song, link = self.song, lookup.link_of(self.song)
         tags = ID3()
-        tags.add(TIT2(encoding=3, text=song["title"]))
+        tags.add(TIT2(encoding=3, text=title or song["title"]))
         tags.add(TPE1(encoding=3, text=song["artist"]))
-        tags.add(TPE2(encoding=3, text=self._main_artist()))
-        if song["album"]:
-            tags.add(TALB(encoding=3, text=song["album"]))
-        track = song.get("number") if song.get("playlist") else song.get("track")
+        tags.add(TPE2(encoding=3, text=album_artist or self._main_artist()))
+        if album or song["album"]:
+            tags.add(TALB(encoding=3, text=album or song["album"]))
+        if track is None:
+            track = song.get("number") if song.get("playlist") else song.get("track")
         if track:
             tags.add(TRCK(encoding=3, text=str(track)))
         if song["year"]:
             tags.add(TDRC(encoding=3, text=song["year"]))
         for name in ("purl", "comment"):        # as in the earlier downloads
             tags.add(TXXX(encoding=3, desc=name, text=link))
-        cover = self._cover()
+        cover = cover if title else self._cover()
         if cover:
             tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Album cover", data=cover))
         tags.save(path, v2_version=4)
@@ -306,8 +340,12 @@ class Job(threading.Thread):
             target = layout.song_path(
                 self.folder, song["title"], song["artist"] if song.get("playlist") else self._main_artist(),
                 album, song.get("track"), song.get("playlist", ""), song.get("number"), song.get("count", 0))
+        return self._place(path, target)
+
+    def _place(self, path, target):
+        song = self.song
         if os.path.exists(target):
-            if video_of(target) == song["id"]:
+            if video_of(target) == song["id"] and not self._split():
                 return target                   # this very song is there already
             stem, number = target[:-4], 2
             while os.path.exists(target):

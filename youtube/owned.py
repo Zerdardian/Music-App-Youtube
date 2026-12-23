@@ -14,7 +14,7 @@ from . import titles
 
 
 def video_of(path):
-    """The id of the YouTube video an MP3 was made from, or None."""
+    """The id of the YouTube video (or song on SoundCloud, see lookup.sc_id) an MP3 was made from, or None."""
     from mutagen.id3 import ID3
     try:
         tags = ID3(path)
@@ -24,6 +24,9 @@ def video_of(path):
         link = str(tags.get(name) or "")
         if "youtu" in link and "v=" in link:
             return link.rsplit("v=", 1)[1][:11]
+        if "soundcloud.com/" in link:
+            from .lookup import sc_id
+            return sc_id(link)
     return None
 
 

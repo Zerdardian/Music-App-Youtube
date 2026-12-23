@@ -25,6 +25,8 @@ FIND, DOWNLOADS, FOLLOWED, SETTINGS = range(4)
 STATUS = {"waiting": "Waiting", "busy": "Downloading…", "done": "Done", "failed": "Failed"}
 # The two parts of a search: (row id, heading).
 MUSIC, VIDEOS = ("#music", "SONGS ON YOUTUBE MUSIC"), ("#videos", "VIDEOS ON YOUTUBE")
+CLOUD = ("#soundcloud", "ON SOUNDCLOUD")
+WHERE = {"all": "Everywhere", "music": "YouTube Music", "youtube": "YouTube", "soundcloud": "SoundCloud"}
 NO_PLAYLIST = "No playlist"
 HAVE = {"same": "Already downloaded", "maybe": "You may have this", "album": "You have this"}
 LISTEN = {"": "▶ Listen", "loading": "Getting it…", "playing": "■ Stop"}
@@ -158,6 +160,10 @@ class YouTubeWindow:
         top.pack(fill="x")
         ttk.Button(top, text="Find", style="Accent.TButton", takefocus=0,
                    command=self.find).pack(side="right", padx=(8, 0))
+        self.where = ttk.Combobox(top, state="readonly", width=14, takefocus=0, values=list(WHERE.values()))
+        self.where.current(list(WHERE).index(self.plugin.settings.get("find_where", "all")))
+        self.where.bind("<<ComboboxSelected>>", lambda e: self._where_changed())
+        self.where.pack(side="right", padx=(8, 0))
         box = tk.Frame(top, bg=colors["PANEL"])
         box.pack(side="left", fill="both", expand=True)
         self.entry = tk.Entry(box, bg=colors["PANEL"], fg=colors["FG"], insertbackground=colors["FG"],
@@ -206,6 +212,7 @@ class YouTubeWindow:
         self.into_var = tk.BooleanVar(self.win, True)
         self.into_check = ttk.Checkbutton(self.options, text="Into the same album folder", variable=self.into_var,
                                           takefocus=0)
+        self._build_chapters(page, colors)
         self._build_listen_bar(page, colors)
 
         # (narrow, for the Tools panel: the columns that can, grow along when it's made wider)
@@ -221,7 +228,101 @@ class YouTubeWindow:
         self.tree.bind("<space>", self._on_space)
         self.tree.bind("<Return>", lambda e: self.add_ticked())
         self.tree.bind("<Control-f>", lambda e: self._focus_entry())
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_chapters())
         self._update_ticks()
+
+    # ------------------------------------------------------------ a long mix with chapters
+    def _build_chapters(self, page, colors):
+        """Under the results, for the song that's selected, if it has chapters: one song, or a song for each chapter."""
+        self._chapters_of = None            # the song shown there
+        self._chapter_turn = 0
+        box = self.chapters = tk.Frame(page, bg=colors["PANEL"])
+        inside = tk.Frame(box, bg=colors["PANEL"])
+        inside.pack(fill="x", padx=12, pady=8)
+        top = tk.Frame(inside, bg=colors["PANEL"])
+        top.pack(fill="x")
+        self.chapters_title = tk.Label(top, text="", bg=colors["PANEL"], fg=colors["FG"], font=("Segoe UI", 10, "bold"), anchor="w")
+        self.chapters_title.pack(side="left")
+        self.chapters_count = tk.Label(top, text="", bg=colors["PANEL"], fg="#e0a030", font=("Segoe UI", 10))
+        self.chapters_count.pack(side="left", padx=(6, 0))
+        self.split_var = tk.BooleanVar(self.win, True)
+        for text, value in (("A song for each chapter", True), ("One song", False)):
+            ttk.Radiobutton(top, text=text, variable=self.split_var, value=value, takefocus=0,
+                            command=self._split_changed).pack(side="right", padx=(12, 0))
+        self.chapter_list = ttk.Treeview(inside, columns=("n", "title", "length"), show="", height=4, selectmode="browse")
+        for column, width, stretch in (("n", 34, False), ("title", 300, True), ("length", 60, False)):
+            self.chapter_list.column(column, width=width, stretch=stretch, anchor="e" if column == "length" else "w")
+        self.chapter_list.pack(fill="x", pady=(6, 0))
+        self.chapter_list.bind("<Double-Button-1>", self._rename_chapter)
+        tk.Label(inside, text="Into one album folder named after the mix, with the same cover. Double-click a name to change it.",
+                 bg=colors["PANEL"], fg=colors["MUTED"], font=("Segoe UI", 9), anchor="w").pack(fill="x", pady=(4, 0))
+
+    def _show_chapters(self):
+        """The selected song: its chapters, looked up first if it's long and they aren't known yet."""
+        rows = [r for r in self.tree.selection() if r in self.songs]
+        song = self.songs[rows[0]] if rows else None
+        if song is not None and "chapters" not in song and (song["length"] or 0) >= lookup.LONG:
+            self._chapter_turn += 1
+            turn, wanted = self._chapter_turn, song
+            song["chapters"] = None         # (being looked up)
+            self.status.configure(text="Looking for chapters in this mix…")
+
+            def found(result, error):
+                if self.win is None:
+                    return
+                wanted["chapters"] = result or []
+                if turn == self._chapter_turn and self.status.cget("text").startswith("Looking for chapters"):
+                    self.status.configure(text=f"{plural(len(result), 'chapter')} in this mix." if result else "This mix has no chapters.")
+                self._show_chapters()
+            self.api.run_in_background(lambda: lookup.find_chapters(wanted), found)
+        if not song or not song.get("chapters"):
+            self._chapters_of = None
+            self.chapters.pack_forget()
+            return
+        self._chapters_of = song
+        song.setdefault("split", True)
+        self.split_var.set(song["split"])
+        self.chapters_title.configure(text=f"{song['title'][:60]} · {fmt_length(song['length'])} ·")
+        self.chapters_count.configure(text=plural(len(song["chapters"]), "chapter"))
+        names = song.get("chapter_titles") or [c["title"] for c in song["chapters"]]
+        self.chapter_list.delete(*self.chapter_list.get_children())
+        for n, (part, name) in enumerate(zip(song["chapters"], names), 1):
+            self.chapter_list.insert("", "end", iid=str(n - 1), values=(n, name, fmt_length(part["end"] - part["start"])))
+        self.chapter_list.configure(height=min(5, len(song["chapters"])))
+        self.chapters.pack(side="bottom", fill="x", pady=(10, 0), before=self.tree.master)
+
+    def _split_changed(self):
+        if self._chapters_of is not None:
+            self._chapters_of["split"] = bool(self.split_var.get())
+
+    def _rename_chapter(self, event):
+        row, song = self.chapter_list.identify_row(event.y), self._chapters_of
+        if not row or song is None:
+            return
+        x, y, width, height = self.chapter_list.bbox(row, "title")
+        entry = ttk.Entry(self.chapter_list)
+        entry.insert(0, self.chapter_list.set(row, "title"))
+        entry.select_range(0, "end")
+        entry.place(x=x, y=y, width=width, height=height)
+        entry.focus_set()
+
+        def done(keep):
+            name = entry.get().strip()
+            entry.destroy()
+            if keep and name:
+                names = song.get("chapter_titles") or [c["title"] for c in song["chapters"]]
+                names[int(row)] = name
+                song["chapter_titles"] = names
+                self.chapter_list.set(row, "title", name)
+        entry.bind("<Return>", lambda e: done(True))
+        entry.bind("<FocusOut>", lambda e: done(True))
+        entry.bind("<Escape>", lambda e: done(False))
+
+    def _where_changed(self):
+        self.where.selection_clear()
+        self.plugin.change(find_where=list(WHERE)[self.where.current()])
+        if self._kind == "search":
+            self.find()
 
     def _build_listen_bar(self, page, colors):
         """Listening: the song, a bar with how far it is, and Stop. Only there while something plays."""
@@ -369,7 +470,7 @@ class YouTubeWindow:
         if kind is None:
             self.status.configure(text=HINT)
         elif kind == "other":
-            self.status.configure(text="That link isn't a song or playlist on YouTube.")
+            self.status.configure(text="That link isn't a song or playlist on YouTube or SoundCloud.")
         else:
             self._start(kind, value, whole)
 
@@ -436,9 +537,19 @@ class YouTubeWindow:
             self.lookups = []
             return
         self.status.configure(text="Searching…" if kind == "search" else "Looking up the link…")
-        self.lookups = [lookup.Lookup(kind, value, self.results)]
-        if kind == "search":
+        self.chapters.pack_forget()
+        self._chapters_of = None
+        if kind != "search":
+            self.lookups = [lookup.Lookup(kind, value, self.results)]
+            return
+        where = self.plugin.settings.get("find_where", "all")
+        self.lookups = []
+        if where in ("all", "youtube"):
+            self.lookups.append(lookup.Lookup(kind, value, self.results))
+        if where in ("all", "music"):
             self.lookups.append(lookup.MusicSearch(value, self.results))
+        if where in ("all", "soundcloud"):
+            self.lookups.append(lookup.Lookup(kind, value, self.results, site="soundcloud"))
 
     def _add_row(self, song):
         row, searching = song["id"], self._kind == "search"
@@ -455,11 +566,15 @@ class YouTubeWindow:
             self.ticked.add(row)        # you asked for these; a search is for choosing
         place = "end"
         if searching:
-            heading, text = MUSIC if song["music"] else VIDEOS
+            cloud = song.get("site") == "soundcloud"
+            heading, text = CLOUD if cloud else MUSIC if song["music"] else VIDEOS
             if not self.tree.exists(heading):
-                self.tree.insert("", 0 if song["music"] else "end", iid=heading, values=(text,), tags="heading")
+                at = 0 if song["music"] else self.tree.index(CLOUD[0]) if not cloud and self.tree.exists(CLOUD[0]) else "end"
+                self.tree.insert("", at, iid=heading, values=(text,), tags="heading")
             if song["music"]:
                 place = sum(s["music"] for s in self.songs.values())    # below the heading and the others
+            elif not cloud and self.tree.exists(CLOUD[0]):              # videos stay above SoundCloud
+                place = self.tree.index(CLOUD[0])
         self.tree.insert("", place, iid=row, image=self._image(song),
                          values=self._values(song))
         self._show_tick(row)

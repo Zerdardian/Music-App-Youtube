@@ -51,15 +51,15 @@ class Listener:
         self.length = max(1, end - begin)
         path = os.path.join(self.folder, f"{turn}.wav")
         os.makedirs(self.folder, exist_ok=True)
-        self.api.run_in_background(lambda: self._fetch(song["id"], begin, end, path),
+        self.api.run_in_background(lambda: self._fetch(lookup.link_of(song), begin, end, path),
                                    lambda result, error: self._fetched(turn, path, error))
 
-    def _fetch(self, video, begin, end, path):
+    def _fetch(self, link, begin, end, path):
         command = [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--no-warnings", "--quiet",
                    "--socket-timeout", "15", "--js-runtimes", "node", "--js-runtimes", "deno",
                    "-f", "bestaudio/best", "--download-sections", f"*{begin}-{end}",
                    "-x", "--audio-format", "wav", "--postprocessor-args", "ExtractAudio:-ar 44100 -ac 2",
-                   "-o", path[:-4] + ".%(ext)s", "--", f"https://www.youtube.com/watch?v={video}"]
+                   "-o", path[:-4] + ".%(ext)s", "--", link]
         with self._lock:
             self._process = subprocess.Popen(
                 command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,

@@ -1,5 +1,5 @@
 """Finding songs on YouTube. A search asks YouTube Music first (MusicSearch: the
-real songs, with their album) and regular YouTube as well; links go to yt-dlp
+real songs, with their album) and regular YouTube as well, and SoundCloud (1.4.0); links go to yt-dlp
 (Lookup). yt-dlp runs as a separate program: that keeps the
 player smooth, can be cancelled at any moment, and an update of yt-dlp works
 without restarting the player."""
@@ -23,6 +23,31 @@ MIX_SONGS = 25          # mixes ("radio") never end
 COVER_WORKERS = 4
 COVER_SIZE = 720        # of the cover that's saved in a song
 HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+SOUNDCLOUD = ("soundcloud.com",)
+SC_OTHER = ("you", "discover", "stream", "search", "upload", "settings", "pages", "charts", "terms-of-use", "messages")
+
+
+def sc_id(link):
+    """The id of a song on SoundCloud, from its link: "sc_" and the path (also as it's saved in a downloaded file)."""
+    path = (urlsplit(link).path if "://" in link else link).strip("/").lower()
+    return "sc_" + re.sub(r"[^a-z0-9-]+", "_", path)
+
+
+def link_of(song):
+    """Where a song is: its page on SoundCloud, or the video on YouTube."""
+    return song.get("url") or f"https://www.youtube.com/watch?v={song['id']}"
+
+
+def _soundcloud(link):
+    """(kind, value) of a link to SoundCloud: a song ("video", as for YouTube), a set or someone's songs ("playlist")."""
+    url = urlsplit(link)
+    parts = [p for p in url.path.split("/") if p]
+    if not parts or parts[0].lower() in SC_OTHER:
+        return "other", link
+    base = "https://soundcloud.com/" + "/".join(parts)
+    if len(parts) == 2 and parts[1] not in ("tracks", "sets", "albums", "likes", "reposts", "popular-tracks"):
+        return "video", base
+    return "playlist", base
 
 
 def parse(text):
@@ -42,6 +67,11 @@ def parse(text):
         host = (url.hostname or "").lower()
     except ValueError:
         return "other", text, None
+    if any(host == h or host.endswith("." + h) for h in SOUNDCLOUD):
+        if host.startswith("on."):             # a short link: yt-dlp follows it
+            return "video", link, None
+        kind, value = _soundcloud(link)
+        return kind, value, None
     if not any(host == h or host.endswith("." + h) for h in HOSTS):
         return ("other" if is_link else "search"), text, None
     query = parse_qs(url.query)
@@ -87,7 +117,7 @@ class Lookup:
     plugin.py tidies them up. Also, if it's there: album_id, track; and from a playlist:
     list_id, index and list_count (its place, and how many there are)."""
 
-    def __init__(self, kind, value, results):
+    def __init__(self, kind, value, results, site="youtube"):
         self.results = results
         self.cancelled = False
         self.left_out = 0           # private and deleted videos
@@ -95,7 +125,7 @@ class Lookup:
         self._lock = threading.Lock()
         args = ["--flat-playlist", "-j"]
         if kind == "search":
-            value = f"ytsearch{SEARCH_RESULTS}:{value}"
+            value = f"{'scsearch' if site == 'soundcloud' else 'ytsearch'}{SEARCH_RESULTS}:{value}"
         elif kind == "video":
             args.append("--no-playlist")
         elif is_mix(value):
@@ -144,6 +174,9 @@ class Lookup:
         except ValueError:
             return None
         video, title = data.get("id"), data.get("title")
+        page = data.get("webpage_url") or ""
+        if "soundcloud.com/" in page and title:
+            return self._soundcloud_song(data, page)
         if not video or len(video) != 11:
             return None                     # a channel or playlist among the results
         if not title or title in ("[Private video]", "[Deleted video]"):
@@ -160,7 +193,55 @@ class Lookup:
                 "index": data.get("playlist_index"), "list_count": data.get("playlist_count") or 0}
         if song["list_id"].startswith("OLAK5uy"):       # an album on YouTube Music
             song.update(music=True, album=song["list"].removeprefix("Album - "), track=song["index"])
+        if data.get("chapters"):
+            song["chapters"] = chapters_from(data["chapters"])
         return song
+
+    @staticmethod
+    def _soundcloud_song(data, page):
+        pictures = [t for t in data.get("thumbnails") or () if t.get("url")]
+        best = max(pictures, key=lambda t: (t.get("width") or 0, "t500x500" in t["url"]), default={})
+        song = {"id": sc_id(page), "url": page, "site": "soundcloud", "title": data.get("track") or data["title"],
+                "artist": data.get("artist") or data.get("uploader") or "", "album": "", "length": data.get("duration"),
+                "cover": best.get("url", ""), "list": data.get("playlist_title") if data.get("playlist_webpage_url", "").startswith("http") else "",
+                "music": False, "cover_from": "video", "cover_checked": True, "list_id": "",
+                "index": data.get("playlist_index"), "list_count": data.get("playlist_count") or 0}
+        if data.get("chapters"):
+            song["chapters"] = chapters_from(data["chapters"])
+        return song
+
+
+LONG = 600                  # seconds: a song this long may be a mix with chapters
+SHORTEST_PART = 20          # seconds: shorter chapters (an intro) don't count
+
+
+def chapters_from(found):
+    """[{"title", "start", "end"}] of what yt-dlp tells, or [] if they aren't songs (fewer than 2)."""
+    chapters = []
+    for n, part in enumerate(found or (), 1):
+        try:
+            start, end = float(part["start_time"]), float(part["end_time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end - start >= SHORTEST_PART:
+            chapters.append({"title": (part.get("title") or "").strip() or f"Part {n}", "start": start, "end": end})
+    return chapters if len(chapters) > 1 else []
+
+
+def find_chapters(song, wait=60):
+    """The chapters of one song (for a background thread): [] if it has none."""
+    command = [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-warnings", "--no-playlist", "--skip-download",
+               "--socket-timeout", "15", "--print", "%(chapters)j", "--", link_of(song)]
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                              env=dict(os.environ, PYTHONUTF8="1"), timeout=wait,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        raise Failed("It takes too long to answer.") from None
+    try:
+        return chapters_from(json.loads(done.stdout.strip().splitlines()[-1]))
+    except (ValueError, IndexError):
+        return []
 
 
 class Failed(Exception):
