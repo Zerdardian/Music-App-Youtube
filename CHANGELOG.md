@@ -2,6 +2,11 @@
 
 What's new in the YouTube plugin for Music Player, newest first.
 
+**1.5.0** (2026-12-26)
+- Better versions in the player (Music Player 1.28.0): a song that sounds poor (cut off, mono, a low MP3 or one made from a
+  poorer file) is looked up on YouTube Music, and “Download it” gets the song from there, also though the library has the poor
+  one. A file that was made from YouTube already isn't looked up again: that's what YouTube has.
+
 **1.4.0** (2026-12-23)
 - SoundCloud too: Find has a choice where to look (Everywhere, YouTube Music, YouTube or SoundCloud), and a link to SoundCloud
   works as one to YouTube. Only songs that SoundCloud lets everybody play.

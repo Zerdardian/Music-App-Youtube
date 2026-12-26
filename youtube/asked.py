@@ -1,6 +1,9 @@
 """Songs that another plugin asks for with a link, such as requests in Twitch chat. Twitch gets to this with
 api.shared("youtube", "ask").
 
+The player's Better versions window (1.5.0) gets to "find_better" and "get_better": is a song that sounds poor on
+YouTube Music, and download it even though the library has it already (the poor one).
+
 A link to YouTube: the song is taken from YouTube Music if it's there, because a video often has talking or
 sounds in it. A link to Spotify: only the names and the length come from there (no account needed), and then
 the song is looked up on YouTube. A song that's in the library already isn't downloaded.
@@ -130,6 +133,8 @@ class Asked:
         self.plugin, self.api = plugin, plugin.api
         self._waiting = []          # Requests whose song is being downloaded
         self.api.share("ask", self.ask)
+        self.api.share("find_better", self.find_better)          # (1.5.0, for the player's Better versions)
+        self.api.share("get_better", self.get_better)
 
     def ask(self, text, tell, only_music=True, longest=0):
         """text: something with a link in it. only_music: only what YouTube Music has as a song. longest: in
@@ -139,6 +144,45 @@ class Asked:
             return None
         request = Request(self, tell)
         self._look_up(request, link[0], only_music, longest)
+        return request
+
+    # ------------------------------------------------------------ better versions (the player's window)
+    def find_better(self, wanted, tell):
+        """Is this song on YouTube Music? wanted: {"path", "title", "artist", "album", "length"} (the length of the whole
+        song). Then tell(song, None) on the app's thread: song is None if it isn't there, or if the file was made from
+        YouTube already (that's what YouTube has); or tell(None, why) if YouTube didn't answer."""
+        path = wanted.get("path")
+
+        def work():
+            from .owned import video_of
+            if path and path.lower().endswith(".mp3") and video_of(path):
+                return None
+            songs = lookup.search_music(f"{wanted['artist']} {wanted['title']}".strip())
+            near = [s for s in songs if s["length"] and abs(s["length"] - (wanted["length"] or 0)) <= NEAR]
+            return lookup.best_match({"album": "", **wanted}, near)
+
+        def done(song, error):
+            if error is not None:
+                tell(None, lookup.explain(str(error)))
+                return
+            if song is not None:
+                song = self.plugin.tidy(song)
+                song = {k: song.get(k) for k in song}
+            tell(song, None)
+        self.api.run_in_background(work, done)
+
+    def get_better(self, song, tell):
+        """Download a song that find_better found, also if a song like it is in the library already. tell(what, value) as for
+        ask(): "found", then "ready" (the path) or "failed" (why). Returns the Request."""
+        request = Request(self, tell)
+        if not self.plugin.folder:
+            request.tell("failed", "no download folder was chosen in the YouTube plugin.")
+            return request
+        request.video = song["id"]
+        self._waiting.append(request)
+        request.new = bool(self.plugin.add_downloads([song], first=True))
+        request.tell("found", {"title": song["title"], "artist": song["artist"], "album": song.get("album") or "",
+                               "new": request.new})
         return request
 
     def _later(self, request, work, then):
